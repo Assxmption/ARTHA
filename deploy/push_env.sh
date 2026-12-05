@@ -30,12 +30,17 @@ val() {  # first non-empty value of KEY in the given env files
   done
 }
 
-declare -A KV=()
-KV[SUPABASE_URL]="$(val SUPABASE_URL .env)"; [[ -n "${KV[SUPABASE_URL]}" ]] || KV[SUPABASE_URL]="$(val VITE_SUPABASE_URL frontend/.env)"
-KV[SUPABASE_ANON_KEY]="$(val SUPABASE_ANON_KEY .env)"; [[ -n "${KV[SUPABASE_ANON_KEY]}" ]] || KV[SUPABASE_ANON_KEY]="$(val VITE_SUPABASE_ANON_KEY frontend/.env)"
-for k in SUPABASE_JWT_SECRET KITE_API_KEY KITE_API_SECRET GEMINI_API_KEY GROQ_API_KEY ADMIN_EMAILS; do
-  KV[$k]="$(val "$k" .env)"
+# KEY<TAB>VALUE lines, built in memory (macOS bash 3.2: no associative arrays).
+PAYLOAD=""
+add() { [[ -n "$2" ]] && PAYLOAD+="$1"$'\t'"$2"$'\n'; return 0; }
+SUPA_URL="$(val SUPABASE_URL .env)"; [[ -n "$SUPA_URL" ]] || SUPA_URL="$(val VITE_SUPABASE_URL frontend/.env)"
+SUPA_ANON="$(val SUPABASE_ANON_KEY .env)"; [[ -n "$SUPA_ANON" ]] || SUPA_ANON="$(val VITE_SUPABASE_ANON_KEY frontend/.env)"
+add SUPABASE_URL "$SUPA_URL"
+add SUPABASE_ANON_KEY "$SUPA_ANON"
+for k in SUPABASE_JWT_SECRET KITE_API_KEY KITE_API_SECRET GEMINI_API_KEY GROQ_API_KEY; do
+  add "$k" "$(val "$k" .env)"
 done
+ADMIN="$(val ADMIN_EMAILS .env)"
 
 read -r -p "Your .dev domain (e.g. artha-yourname.dev): " DOMAIN
 DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"
@@ -43,20 +48,20 @@ DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"
 read -r -s -p "Supabase Session pooler connection string (hidden, port 5432): " DB; echo
 [[ "$DB" == postgres*://*:5432/* ]] || { echo "Expected a postgresql://...:5432/... session-pooler string." >&2; exit 1; }
 [[ "$DB" == *sslmode=* ]] || DB="${DB}$([[ "$DB" == *\?* ]] && echo '&' || echo '?')sslmode=require"
-if [[ -z "${KV[ADMIN_EMAILS]}" ]]; then
-  read -r -p "Operator (admin) email(s), comma-separated: " ADMIN; KV[ADMIN_EMAILS]="$ADMIN"
+if [[ -z "$ADMIN" ]]; then
+  read -r -p "Operator (admin) email(s), comma-separated: " ADMIN
 fi
-
-KV[ARTHA_DOMAIN]="$DOMAIN"
-KV[ALLOWED_ORIGINS]="https://$DOMAIN"
-KV[KITE_REDIRECT_URL]="https://$DOMAIN/api/kite/callback"
-KV[DATABASE_URL]="$DB"
+add ADMIN_EMAILS "$ADMIN"
+add ARTHA_DOMAIN "$DOMAIN"
+add ALLOWED_ORIGINS "https://$DOMAIN"
+add KITE_REDIRECT_URL "https://$DOMAIN/api/kite/callback"
+add DATABASE_URL "$DB"
 
 echo "Will set on $VM:"
-for k in "${!KV[@]}"; do printf '  %-20s %s\n' "$k" "$([[ -n "${KV[$k]}" ]] && echo set || echo '(empty, left as is)')"; done | sort
+printf '%s' "$PAYLOAD" | cut -f1 | sort | sed 's/^/  /'
 
-# Ship KEY<TAB>VALUE lines over stdin; the remote side rewrites only those keys.
-for k in "${!KV[@]}"; do [[ -n "${KV[$k]}" ]] && printf '%s\t%s\n' "$k" "${KV[$k]}"; done | \
+# Ship the lines over stdin; the remote side rewrites only those keys.
+printf '%s' "$PAYLOAD" | \
   ssh -i "$SSH_KEY" "$VM" 'python3 -c "
 import sys, pathlib
 p = pathlib.Path(\"/opt/artha/.env\")
@@ -73,4 +78,4 @@ p.chmod(0o600)
 empty = [l.split(\"=\")[0] for l in lines if l and not l.startswith(\"#\") and l.endswith(\"=\")]
 print(\"Updated /opt/artha/.env.\", (\"Still empty: \" + \", \".join(empty)) if empty else \"Nothing left empty.\")
 "'
-unset DB KV
+unset DB PAYLOAD
