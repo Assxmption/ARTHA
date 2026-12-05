@@ -1,0 +1,54 @@
+# ARTHA production stack for the Azure B1s VM (1 GB RAM + 2 GB swap).
+# Lives at /opt/artha/docker-compose.prod.yml next to Caddyfile and .env.
+#   ARTHA_TAG=<sha> docker compose -f /opt/artha/docker-compose.prod.yml up -d
+# ARTHA_DOMAIN is read from /opt/artha/.env by Caddy (env_file) and by compose
+# interpolation when run with --env-file /opt/artha/.env.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"     # HTTP/3
+    env_file: /opt/artha/.env   # supplies ARTHA_DOMAIN to the Caddyfile
+    volumes:
+      - /opt/artha/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # certificates + ACME account: must persist
+      - caddy_config:/config
+    depends_on:
+      - app
+    mem_limit: 128m
+    logging: *logging
+
+  app:
+    image: ghcr.io/assxmption/artha:${ARTHA_TAG:-latest}
+    restart: unless-stopped
+    env_file: /opt/artha/.env
+    expose:
+      - "8000"                  # reachable only through Caddy, never published
+    volumes:
+      - artha_cache:/app/data_cache   # seeded from the image on first start
+    # 1 GB VM: ~200 MB for the OS, Docker and Caddy. The app may spill into
+    # swap (memswap_limit) rather than be OOM-killed during a backtest.
+    mem_limit: 720m
+    memswap_limit: 1600m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/api/health/ready"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 180s        # migrations + first paper/signal cycle
+    logging: *logging
+
+volumes:
+  artha_cache:
+  caddy_data:
+  caddy_config:
