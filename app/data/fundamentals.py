@@ -20,8 +20,11 @@ Reference: docs/ARTHA_ARCHITECTURE.md §4.2 (Corporate Filings row)
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from datetime import date
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -465,6 +468,74 @@ def compute_market_fundamentals(
     return rows
 
 
+# ── Per-symbol, per-day disk cache ─────────────────────────────────────────────
+#
+# /api/quant/fundamentals/{symbol} and the narrative route used to refetch
+# yfinance statements and OHLCV on every request. The finished rows are now
+# cached once per symbol, FY range and IST day under data_cache/fundamentals/
+# (ignored by the repo's data_cache/* rule).
+#
+# Who may share a cache file: the statement rows come from yfinance only, but
+# the market-derived rows are computed from fetch_nse_ohlcv, which serves the
+# operator (and a visitor with their own Kite account) bars fetched through
+# that Kite account. So the cache is split by kite.data_tier(), the same way
+# app/data/nse.py splits its bar cache: the public tier is one shared cache
+# (yfinance / delayed sources only), and Kite-backed tiers never leak to it.
+#
+# Stored per row: every FundamentalRow field except fact_id and created_at,
+# which identify one Fact Store write. A cache hit gets fresh ones, because
+# the Fact Store upserts on fact_id: reusing an id across jobs would move a
+# fact from one job's report to another's.
+
+_FUNDAMENTALS_CACHE_DIR = Path(os.getenv("ARTHA_FUNDAMENTALS_CACHE_DIR", "data_cache/fundamentals"))
+_CACHE_VERSION = 1
+_PER_FACT_FIELDS = {"fact_id", "created_at"}
+
+
+def _fundamentals_cache_path(symbol: str, start_fy: int, end_fy: int) -> Path:
+    import hashlib
+
+    from app.data import kite
+    from app.data.nse import ist_today
+
+    tier = kite.data_tier()
+    if tier == "operator":
+        base = _FUNDAMENTALS_CACHE_DIR
+    elif tier == "public":
+        base = _FUNDAMENTALS_CACHE_DIR / "public"
+    else:
+        base = _FUNDAMENTALS_CACHE_DIR / "users" / hashlib.sha256(tier.encode()).hexdigest()[:16]
+    return base / f"{symbol}_FY{start_fy}-{end_fy}_{ist_today().isoformat()}.json"
+
+
+def _read_fundamentals_cache(path: Path) -> Optional[list[FundamentalRow]]:
+    """Rows from a cache file, or None if it is missing or unusable (then refetch)."""
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("version") != _CACHE_VERSION or not isinstance(payload.get("rows"), list):
+            raise ValueError("unexpected cache layout")
+        return [FundamentalRow.model_validate(r) for r in payload["rows"]]
+    except Exception as e:  # corrupt / partial / schema drift → refetch
+        logger.warning("Ignoring unreadable fundamentals cache %s: %s", path.name, type(e).__name__)
+        return None
+
+
+def _write_fundamentals_cache(path: Path, rows: list[FundamentalRow]) -> None:
+    payload = {
+        "version": _CACHE_VERSION,
+        "rows": [r.model_dump(mode="json", exclude=_PER_FACT_FIELDS) for r in rows],
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)            # atomic: readers never see a half-written file
+    except OSError as e:                 # a read-only disk must not break the request
+        logger.warning("Could not write fundamentals cache %s: %s", path.name, e)
+
+
 # ── Combined pipeline ──────────────────────────────────────────────────────────
 
 def get_full_fundamentals(
@@ -482,12 +553,26 @@ def get_full_fundamentals(
          from OHLCV data — always available.
 
     Returns all FundamentalRow objects, sorted by fiscal year and metric.
+    Results are cached on disk per symbol, FY range, data tier and IST day.
+    An empty result is not cached, so a transient fetch failure is retried.
     """
     symbol = normalize_nse_symbol(symbol)
     if end_fy is None:
         today = date.today()
         end_fy = today.year if today.month >= 4 else today.year
 
+    cache_path = _fundamentals_cache_path(symbol, start_fy, end_fy)
+    cached = _read_fundamentals_cache(cache_path)
+    if cached is not None:
+        return cached
+
+    rows = _compute_full_fundamentals(symbol, start_fy, end_fy)
+    if rows:
+        _write_fundamentals_cache(cache_path, rows)
+    return rows
+
+
+def _compute_full_fundamentals(symbol: str, start_fy: int, end_fy: int) -> list[FundamentalRow]:
     all_rows: list[FundamentalRow] = []
 
     # 1. Financial statements (covers all available years automatically)
