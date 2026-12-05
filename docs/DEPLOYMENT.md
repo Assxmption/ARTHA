@@ -103,6 +103,213 @@ verification and reset emails get dropped. Use custom SMTP:
    `https://<your-host>/reset-password` to the redirect allow-list, so emailed
    links work too.
 
+## Production: Azure VM + Supabase Postgres
+
+```
+browser ──HTTPS──▶ Caddy (TLS, :443) ──▶ app container (uvicorn, 1 worker,
+                                          paper + signal schedulers in-process)
+                                              │
+                                              ▼  Session pooler :5432, TLS
+                                         Supabase Postgres, schema `artha`
+VM: artha-backup.timer, 03:00 IST ──pg_dump | age──▶ Azure Blob `artha-backups`
+GitHub: push to main ──▶ CI ──▶ image on GHCR ──SSH──▶ VM pull + up ──▶ readiness gate / rollback
+```
+
+Files: `deploy/` (compose file, Caddyfile, provisioning, backups, restore
+drill), `.github/workflows/ci.yml` and `deploy.yml`.
+
+### 1. Azure resources
+
+`deploy/azure_create.sh` creates them (not in this branch). It makes a
+**B1s** VM (1 GB RAM, Ubuntu 24.04) with a static public IP, an NSG allowing 22
+(your IP only), 80 and 443, and a storage account with a private container
+`artha-backups`. The region is **`indiasouthcentral`**: this subscription's
+policy forbids `centralindia`. Keep the storage account in the same region.
+
+### 2. Provision the VM
+
+```bash
+scp -r deploy/ azureuser@<vm-ip>:~/artha-deploy
+ssh azureuser@<vm-ip> 'sudo SSH_ALLOW_CIDR=<your-ip>/32 bash ~/artha-deploy/provision_vm.sh'
+```
+
+`provision_vm.sh` is idempotent: re-run it after changing anything in `deploy/`.
+It sets up a 2 GB swapfile (`vm.swappiness=10`), Docker Engine and the compose
+plugin from Docker's apt repo, `postgresql-client-17` (for backups), ufw, fail2ban
+and unattended security upgrades (no automatic reboots). It installs
+`/opt/artha/{docker-compose.prod.yml,Caddyfile,tag.env}`, a `.env` template
+(mode 0600) and the `artha` wrapper (`artha ps`, `artha logs -f app`,
+`artha up -d`). It also installs the backup timer. Log out and back in once so
+the docker group applies.
+
+Memory budget on 1 GB: the app is capped at 720 MB of RAM (1.6 GB including
+swap) and Caddy at 128 MB. FinBERT does not fit. Heavy backtests spill into
+swap rather than being OOM-killed.
+
+### 3. DNS at Namecheap
+
+Domain List → *Manage* → **Advanced DNS**:
+
+1. Delete the parking records (the default `CNAME www → parkingpage…` and the
+   URL Redirect record).
+2. Add an **A Record**: Host `@` (or a subdomain such as `artha`), Value
+   `<vm-ip>`, TTL Automatic.
+3. Wait for `dig +short <domain>` to return the VM's IP.
+
+`.dev` is on the browsers' HSTS preload list: browsers only ever use HTTPS, so
+the site is unreachable until Caddy has its certificate. Caddy gets it
+automatically from Let's Encrypt, which needs ports 80 and 443 open and the A
+record already pointing at the VM. Watch it with `artha logs -f caddy`.
+
+### 4. Database connection string (Supabase Session pooler)
+
+Supabase dashboard → **Connect** → **Session pooler**:
+
+```
+postgresql://postgres.<project-ref>:<db-password>@aws-0-<region>.pooler.supabase.com:5432/postgres?sslmode=require
+```
+
+- **Port 5432 (session mode), never 6543.** The transaction pooler hands each
+  statement to a different server connection. That breaks the session advisory
+  locks that elect the single owner of the paper and signal schedulers
+  (`app/quant/leader.py`).
+- Not the direct `db.<ref>.supabase.co` host: on the free plan it is IPv6-only,
+  and the VM has IPv4 only.
+- The app keeps its tables in schema `artha` (`ARTHA_DB_SCHEMA=artha`), next to
+  Supabase's own `public.watchlists` and `auth` tables.
+
+### 5. Fill in `/opt/artha/.env`
+
+The template lists every variable; leave none of the required ones empty.
+
+| Variable | Value |
+|---|---|
+| `APP_ENV`, `AUTH_REQUIRED`, `ARTHA_DB_SCHEMA`, `TRUSTED_PROXY_HOPS` | Pre-filled: `production`, `true`, `artha`, `1` (Caddy is the one proxy) |
+| `ARTHA_DOMAIN` | Bare domain, e.g. `artha.example.dev` (Caddy's site address) |
+| `ALLOWED_ORIGINS` | `https://<domain>`. Keep it **first** if you list several: visitors' Kite callback URL is built from the first entry |
+| `ADMIN_EMAILS` | Your sign-in email |
+| `DATABASE_URL` | The session-pooler string from step 4 |
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_JWT_SECRET` | Supabase → Project settings → API |
+| `KITE_API_KEY`, `KITE_API_SECRET` | Your Kite Connect app (leave `KITE_API_KEY` empty to run without Kite) |
+| `KITE_REDIRECT_URL` | `https://<domain>/api/kite/callback` |
+| `KITE_SESSION_KEY` | Fernet key: `python3 -c "import base64,os;print(base64.urlsafe_b64encode(os.urandom(32)).decode())"`. Required when Kite is configured. Losing it only means logging in to Kite again |
+| `GEMINI_API_KEY`, `GROQ_API_KEY` | LLM keys (see *Who pays for AI* above) |
+
+The production start-up guard refuses to start if any required value is
+missing; `artha logs app` says which one.
+
+### 6. Kite developer console redirect URLs
+
+- **Your (operator) app:** set the redirect URL to
+  `https://<domain>/api/kite/callback`, matching `KITE_REDIRECT_URL` exactly.
+- **Visitors' own Kite apps:** a visitor who connects their own Kite Connect app
+  (Settings → *Your own Kite*) must set the redirect URL in **their** console to
+  `https://<domain>/api/kite/user/callback`. The Settings page shows them this URL.
+
+### 7. GitHub settings
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `DEPLOY_HOST` | VM public IP |
+| Secret | `DEPLOY_USER` | `azureuser` (the user `provision_vm.sh` added to the docker group) |
+| Secret | `DEPLOY_SSH_KEY` | Private key of a deploy-only key pair; add its public half to `~/.ssh/authorized_keys` on the VM |
+| Secret | `DEPLOY_KNOWN_HOSTS` | Recommended: output of `ssh-keyscan <vm-ip>`, checked against the VM's fingerprint. Without it each run trusts the key it sees |
+| Variable | `ARTHA_DOMAIN` | The domain |
+| Variable | `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` | Public values the frontend build inlines; without them sign-in does not work |
+
+If you lock SSH to your IP (`SSH_ALLOW_CIDR`, NSG), GitHub's runners cannot reach
+port 22. Then either allow SSH from anywhere, with key-only auth and fail2ban, or
+deploy by hand (below). Consider making branch protection on `main` require the
+CI checks.
+
+### 8. Deploy
+
+`deploy.yml` runs on every push to `main`, and from *Actions → Deploy → Run
+workflow* for any branch, tag or SHA (the way to roll back by hand). It:
+
+1. runs the full CI (`ci.yml`: SQLite tests, Postgres 16 tests, frontend build);
+2. builds `linux/amd64` with `GIT_COMMIT=<sha>` and pushes
+   `ghcr.io/assxmption/artha:<sha>` and `:latest`;
+3. over SSH, logs the VM in to GHCR with the job's short-lived token, tags the
+   running image locally as `:previous`, pulls the new tag, writes it to
+   `/opt/artha/tag.env` and recreates the stack;
+4. polls `https://<domain>/api/health/ready` every 10 s for up to 3 minutes. If
+   the domain does not resolve to the VM yet, it asks the app from inside the
+   VM instead (plain `http://<ip>` would only get Caddy's redirect to HTTPS);
+5. if the app never returns 200, prints the app's last log lines, recreates the
+   stack on `:previous` and fails the run. A first deploy has nothing to roll
+   back to: it just fails.
+
+Every deploy and rollback is appended to `/opt/artha/deploy.log`.
+
+**First deploy.** Push to `main` or run the workflow manually. Readiness needs
+a reachable database, a paper-engine cycle and a signal-engine result, so the
+first start can take a couple of minutes. To deploy without GitHub, run this on
+the VM:
+
+```bash
+echo ARTHA_TAG=<sha-or-latest> > /opt/artha/tag.env
+artha pull && artha up -d && artha ps
+```
+
+The GHCR package is private by default, so a manual pull needs `docker login
+ghcr.io` with a PAT that has `read:packages`. Alternatively, make the package
+public under *Package settings*.
+
+**Known issue:** `/api/health/ready` fails the signal engine when its result
+is older than 36 h. Over a weekend or a market holiday the last result dates
+from the previous session's close, so readiness reports 503 even though
+nothing is wrong. Until that check follows the NSE calendar, a weekend deploy
+can be rolled back for this reason alone. Deploy on a trading day, or run the
+workflow manually with `health_path` set to `/api/health`.
+
+### 9. Uptime monitoring
+
+Create a free HTTP(S) monitor on [UptimeRobot](https://uptimerobot.com) or
+[Better Stack](https://betterstack.com/uptime) for
+`https://<domain>/api/health/ready`, every 5 minutes, alerting on any non-200
+by email or push. The endpoint is exempt from rate limiting and returns
+`{"ready": false, "checks": {...}}` with 503 when the database is unreachable
+or an engine has stalled; the `checks` object says which. (See the known issue
+above about weekends.)
+
+### 10. Backups and the restore drill
+
+Supabase's free plan has no backups, so the VM makes its own:
+`artha-backup.timer` runs `/usr/local/sbin/artha-backup` at 03:00 IST. It dumps
+schema `artha` and `public.watchlists` (two custom-format dumps), encrypts them
+with [age](https://age-encryption.org) and uploads to Blob container
+`artha-backups`. Retention: 30 daily and 12 monthly copies remotely, 7 locally
+in `/var/backups/artha`. A failure exits non-zero and shows in
+`systemctl status artha-backup` and `journalctl -u artha-backup`.
+
+One-time setup:
+
+```bash
+# On your laptop: the identity (private key) never goes on the VM.
+age-keygen -o ~/.config/artha/backup-identity.txt   # prints the public key (age1...)
+# Store a copy of the identity in your password manager.
+
+# A container SAS for the VM (read/add/create/write/delete/list):
+az storage container generate-sas --account-name <acct> --name artha-backups \
+  --permissions racwdl --expiry <date-within-a-year> --https-only --auth-mode key -o tsv
+```
+
+On the VM, as root: put the `age1...` public key in
+`/etc/artha/backup-recipients.txt`, and the storage account name and SAS in
+`/etc/artha/backup.env`. Then test:
+
+```bash
+sudo systemctl start artha-backup && journalctl -u artha-backup -n 30 --no-pager
+```
+
+Set a reminder to renew the SAS before it expires. The backup fails loudly once
+it does.
+
+Once a month, restore the latest off-site copy into a throwaway local
+`postgres:17` and compare row counts: [`deploy/restore_drill.md`](../deploy/restore_drill.md).
+It also covers restoring production.
+
 ## Choosing a free host (checked 2026-11-25 — verify current terms)
 
 | Host | Free resources | Fit for ARTHA |
