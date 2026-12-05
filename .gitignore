@@ -88,3 +88,6 @@ Desktop.ini
 
 # Generated AI analysis reports (kept locally, not in the repo)
 data/Reports/analysis_*
+
+# Rendered film masters (hundreds of MB; kept locally, not in git)
+docs/film/*.mp4
