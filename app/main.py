@@ -180,14 +180,23 @@ def readiness() -> tuple[bool, dict]:
                                   "age_seconds": None if age is None else int(age), "limit_seconds": limit_s,
                                   "state": paper_scheduler.state}
     try:
-        from app.quant.live_dashboard import CACHE_PATH
+        from app.quant.live_dashboard import CACHE_PATH, _last_close_boundary
 
         computed = _json.loads(CACHE_PATH.read_text()).get("computed_at")
-        age = (now - _dt.fromisoformat(computed)).total_seconds() if computed else None
+        computed_at = _dt.fromisoformat(computed) if computed else None
+        if computed_at is not None and computed_at.tzinfo is None:
+            computed_at = computed_at.replace(tzinfo=IST)
+        age = (now - computed_at).total_seconds() if computed_at else None
+        boundary = _last_close_boundary(now)
+        # Fresh = computed after the most recent completed session close (the
+        # engine's own rule), with an hour's grace for the post-close recompute.
+        # A fixed age limit failed every weekend and holiday.
+        fresh = computed_at is not None and computed_at >= boundary - _td(hours=24) and (
+            computed_at >= boundary or (now - boundary) <= _td(hours=1))
     except (OSError, ValueError):
-        computed, age = None, None
-    checks["signal_engine"] = {"ok": age is not None and age <= 36 * 3600, "computed_at": computed,
-                               "age_seconds": None if age is None else int(age)}
+        computed, age, boundary, fresh = None, None, None, False
+    checks["signal_engine"] = {"ok": fresh, "computed_at": computed, "age_seconds": None if age is None else int(age),
+                               "last_close": boundary.isoformat() if boundary else None}
     ready = all(c.get("ok", True) for c in checks.values() if isinstance(c, dict))
     return ready, checks
 

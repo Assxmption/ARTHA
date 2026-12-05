@@ -61,3 +61,31 @@ def test_production_guard_lists_every_missing_setting(monkeypatch):
         assert needle in problems
     monkeypatch.setenv("APP_ENV", "development")
     assert check_production_config() == []          # local runs are never blocked
+
+
+def test_signal_engine_is_fresh_over_a_weekend(tmp_path, monkeypatch):
+    """Sunday: the newest possible result is from Friday's close, ~40 h old. Still ready."""
+    from datetime import datetime as real_dt
+
+    import app.main as main_mod
+    from app.quant import live_dashboard, paper_book as pb
+
+    sunday = real_dt(2026, 12, 6, 10, 0, tzinfo=pb.IST)
+    friday_after_close = real_dt(2026, 12, 4, 16, 45, tzinfo=pb.IST)
+    dash = tmp_path / "dashboard.json"
+    dash.write_text(json.dumps({"computed_at": friday_after_close.isoformat()}))
+    monkeypatch.setattr(live_dashboard, "CACHE_PATH", dash)
+    monkeypatch.setenv("PAPER_TRADING_ENABLED", "false")
+
+    class _DT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return sunday
+
+    monkeypatch.setattr("datetime.datetime", _DT)
+    ready, checks = main_mod.readiness()
+    assert checks["signal_engine"]["ok"] is True, checks
+    # A result from before Friday's close is stale.
+    dash.write_text(json.dumps({"computed_at": real_dt(2026, 12, 3, 16, 45, tzinfo=pb.IST).isoformat()}))
+    ready, checks = main_mod.readiness()
+    assert checks["signal_engine"]["ok"] is False
