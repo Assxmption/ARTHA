@@ -1,8 +1,9 @@
 # ARTHA production stack for the Azure B1s VM (1 GB RAM + 2 GB swap).
-# Lives at /opt/artha/docker-compose.prod.yml next to Caddyfile and .env.
-#   ARTHA_TAG=<sha> docker compose -f /opt/artha/docker-compose.prod.yml up -d
-# ARTHA_DOMAIN is read from /opt/artha/.env by Caddy (env_file) and by compose
-# interpolation when run with --env-file /opt/artha/.env.
+# Lives at /opt/artha/docker-compose.prod.yml next to Caddyfile, .env and tag.env
+# (all installed by deploy/provision_vm.sh). Run it through the wrapper:
+#   artha up -d        # = docker compose --env-file /opt/artha/tag.env -f /opt/artha/docker-compose.prod.yml up -d
+# tag.env holds only ARTHA_TAG (rewritten by every deploy); the containers get
+# their settings, ARTHA_DOMAIN included, from /opt/artha/.env via env_file.
 
 x-logging: &logging
   driver: json-file
