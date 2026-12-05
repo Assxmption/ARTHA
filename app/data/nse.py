@@ -205,6 +205,8 @@ def fetch_nse_ohlcv(
     if start_date > end_date:
         return _empty_ohlcv()
 
+    if cache_dir == _DEFAULT_CACHE_DIR:
+        cache_dir = _tier_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / f"{symbol}.parquet"
 
@@ -253,6 +255,24 @@ def fetch_nse_ohlcv(
         logger.warning("Cache write failed for %s: %s", symbol, e)
 
     return _slice(merged, start_date, end_date)
+
+
+def _tier_cache_dir() -> Path:
+    """Bars fetched through one Kite account are cached separately from everyone
+    else's: the operator keeps the existing cache, the public gets its own (filled
+    only from delayed sources), and each visitor with their own Kite account gets
+    theirs. Otherwise a cached provisional bar from the operator's account could
+    be served to a public visitor when the delayed source has nothing newer."""
+    import hashlib
+
+    from app.data import kite
+
+    tier = kite.data_tier()
+    if tier == "operator":
+        return _DEFAULT_CACHE_DIR
+    if tier == "public":
+        return _DEFAULT_CACHE_DIR / "public"
+    return _DEFAULT_CACHE_DIR / "users" / hashlib.sha256(tier.encode()).hexdigest()[:16]
 
 
 def _slice(df: pd.DataFrame, start_date: date, end_date: date) -> pd.DataFrame:

@@ -187,14 +187,14 @@ class MoversCache:
     def __init__(self, symbols: Callable[[], list[str]] = universe_symbols):
         self._symbols = symbols
         self._lock = threading.Lock()
-        self._at = 0.0
-        self._ttl = 0.0
-        self._body: Optional[dict] = None
+        self._slots: dict[str, tuple[float, float, dict]] = {}   # data tier -> (at, ttl, body)
 
     def get(self, top_n: int = 10) -> dict:
+        tier = kite.data_tier()        # the operator's Kite view is never served to the public
         with self._lock:
-            if self._body and time.monotonic() - self._at < self._ttl:
-                return self._shape(self._body, top_n)
+            hit = self._slots.get(tier)
+            if hit and time.monotonic() - hit[0] < hit[1]:
+                return self._shape(hit[2], top_n)
             symbols = self._symbols()
             stale: list[str] = []
             rows = _kite_rows(symbols)
@@ -218,7 +218,7 @@ class MoversCache:
                     "note": "Not the official NIFTY 50 constituent list.",
                 },
             }
-            self._body, self._at, self._ttl = body, time.monotonic(), ttl
+            self._slots[tier] = (time.monotonic(), ttl, body)
             return self._shape(body, top_n)
 
     @staticmethod

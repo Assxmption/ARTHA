@@ -422,7 +422,9 @@ def get_watchlist(
 
     results = []
     with ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_sym = {executor.submit(fetch_symbol, sym): sym for sym in sym_list}
+        import contextvars as _cv
+
+        future_to_sym = {executor.submit(_cv.copy_context().run, fetch_symbol, sym): sym for sym in sym_list}
         # Keep original order
         res_map = {}
         for future in as_completed(future_to_sym):

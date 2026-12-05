@@ -15,6 +15,7 @@ Endpoints:
 
 import json
 import logging
+import threading
 
 import pandas as pd
 from pathlib import Path
@@ -318,7 +319,9 @@ async def get_regime():
     """
     import time as _time
     
-    cache_key = "_regime_cache"
+    from app.data import kite as _kite
+
+    cache_key = f"_regime_cache_{_kite.data_tier()}"   # Kite-based result stays with the operator
     cache_ttl = 4 * 3600  # 4 hours
     
     # Check cache
@@ -465,6 +468,24 @@ def get_fundamentals(symbol: str):
 # Shared narrative cache: a narrative is generated once per symbol per IST day
 # and served to every visitor, so page views never spend LLM quota twice.
 _NARRATIVE_TTL_S = 12 * 3600
+
+_fact_store = None
+_fact_store_lock = threading.Lock()
+
+
+def _shared_fact_store():
+    """One FactStore per process. Creating one per request opened a new
+    Postgres pool (and re-ran DDL) on every narrative call."""
+    global _fact_store
+    if _fact_store is None:
+        with _fact_store_lock:
+            if _fact_store is None:
+                from app.factstore.store import FactStore
+
+                _fact_store = FactStore()
+    return _fact_store
+
+
 _narrative_cache: dict[str, tuple[float, str]] = {}
 _narrative_locks: dict[str, "threading.Lock"] = {}
 _narrative_guard = __import__("threading").Lock()
@@ -487,7 +508,6 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
 
     from app.agents.fundamentals_agent import stream_fundamentals_narrative
     from app.data.fundamentals import get_full_fundamentals
-    from app.factstore.store import FactStore
     from app.llm.keys import KeyFormatError, LLMKeyRequired, keys_from_headers, resolve_access, use_keys
 
     symbol = symbol.upper().strip()
@@ -529,7 +549,7 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
                 if not rows:
                     yield f"No fundamental data found for {symbol}."
                     return
-                store = FactStore()
+                store = _shared_fact_store()
                 job_id = f"ui_fund_{symbol}_{int(time.time())}"
                 for row in rows:
                     row.job_id = job_id
@@ -553,7 +573,6 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
 def get_fundamentals_narrative(symbol: str):
     """Generate LLM narrative for a specific symbol's fundamentals."""
     from app.data.fundamentals import get_full_fundamentals
-    from app.factstore.store import FactStore
     from app.agents.fundamentals_agent import narrate_fundamentals
     import time
     
@@ -564,7 +583,7 @@ def get_fundamentals_narrative(symbol: str):
             
         # Run the LLM narrator model
         try:
-            store = FactStore()
+            store = _shared_fact_store()
             job_id = f"ui_fund_{symbol.upper()}_{int(time.time())}"
             # Assign job_id to rows so citations can be validated
             for row in rows:

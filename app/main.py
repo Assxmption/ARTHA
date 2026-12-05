@@ -99,6 +99,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# In the web server, code not scoped to a request's caller is treated as public,
+# so nothing can reach the operator's Kite account by accident (app/data/kite.py).
+from app.data import kite as _kite_mode
+_kite_mode.enable_server_mode()
+
 # ── Security Middleware ────────────────────────────────────────────────────────
 # Replaces the old `allow_origins=["*"]` with defense-in-depth.
 from app.security import apply_security
@@ -137,14 +142,65 @@ async def health_check() -> dict:
     return {
         "status": "ok",
         "service": "artha",
-        "factstore_backend": (
-            "postgres"
-            if os.getenv("DATABASE_URL", "").startswith(("postgres://", "postgresql://"))
-            else "sqlite"
-        ),
+        "factstore_backend": "postgres" if _db_is_postgres() else "sqlite",
         "frontend_build_present": (Path("frontend/dist/index.html").exists()),
         "optional_dependencies": optional_dependencies,
     }
+
+def _db_is_postgres() -> bool:
+    from app import db
+
+    return db.is_postgres_configured()
+
+
+def readiness() -> tuple[bool, dict]:
+    """Is this instance actually doing its job? Database reachable, paper engine
+    cycling on time (by whichever process owns it), signal engine fresh."""
+    import json as _json
+    from datetime import datetime as _dt, timedelta as _td
+
+    from app import db
+    from app.quant.paper_book import IST, in_session, paper_scheduler
+
+    checks: dict = {}
+    ok_db, err = db.ping()
+    checks["database"] = {"ok": ok_db, "backend": "postgres" if _db_is_postgres() else "sqlite", "error": err}
+
+    now = _dt.now(IST)
+    paper_on = os.getenv("PAPER_TRADING_ENABLED", "true").lower() == "true"
+    if paper_on and ok_db:
+        limit_s = (2 * paper_scheduler.interval_open + 180) if in_session(now) else (2 * paper_scheduler.interval_closed + 300)
+        try:
+            last = paper_scheduler.engine().ledger.runs(limit=1)
+            last_at = _dt.fromisoformat(last[0]["started_at"]) if last else None
+        except Exception as exc:
+            last_at, checks["paper_engine_error"] = None, type(exc).__name__
+        age = (now - last_at).total_seconds() if last_at else None
+        checks["paper_engine"] = {"ok": age is not None and age <= limit_s, "last_run_at": last_at.isoformat() if last_at else None,
+                                  "age_seconds": None if age is None else int(age), "limit_seconds": limit_s,
+                                  "state": paper_scheduler.state}
+    try:
+        from app.quant.live_dashboard import CACHE_PATH
+
+        computed = _json.loads(CACHE_PATH.read_text()).get("computed_at")
+        age = (now - _dt.fromisoformat(computed)).total_seconds() if computed else None
+    except (OSError, ValueError):
+        computed, age = None, None
+    checks["signal_engine"] = {"ok": age is not None and age <= 36 * 3600, "computed_at": computed,
+                               "age_seconds": None if age is None else int(age)}
+    ready = all(c.get("ok", True) for c in checks.values() if isinstance(c, dict))
+    return ready, checks
+
+
+@app.get("/api/health/ready", tags=["System"])
+async def health_ready():
+    """Readiness for uptime monitors and the deploy health gate (503 when not ready)."""
+    from fastapi.responses import JSONResponse
+    from starlette.concurrency import run_in_threadpool
+
+    ready, checks = await run_in_threadpool(readiness)
+    return JSONResponse({"ready": ready, "checks": checks}, status_code=200 if ready else 503)
+
 
 # ── Static Files (Frontend) ───────────────────────────────────────────────────
 frontend_dir = Path("frontend/dist")
@@ -173,6 +229,24 @@ if frontend_dir.exists():
         if requested is not None and requested.is_relative_to(_dist_root) and requested.is_file():
             return FileResponse(str(requested))
         return FileResponse(str(_dist_root / "index.html"))
+
+@app.middleware("http")
+async def kite_data_scope(request: Request, call_next):
+    """Kite data only through the caller's own account (licence: personal use).
+    The operator uses the server's app; a visitor only their own connected app;
+    everyone else gets the labelled delayed sources. The operator's account is
+    never used for anyone else."""
+    if not request.url.path.startswith("/api"):
+        return await call_next(request)
+    from starlette.concurrency import run_in_threadpool
+
+    from app.data import kite
+    from app.security.auth import resolve_kite_caller
+
+    kind, user_id = await run_in_threadpool(resolve_kite_caller, request.headers.get("authorization"))
+    with kite.caller_scope(kite.Caller(kind, user_id)):
+        return await call_next(request)
+
 
 @app.middleware("http")
 async def add_cache_control_header(request: Request, call_next):
