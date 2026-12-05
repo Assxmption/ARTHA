@@ -106,3 +106,11 @@ def ledger_backend(request, monkeypatch):
         for schema in schemas.values():
             cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
     conn.close()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_fundamentals_cache(monkeypatch, tmp_path):
+    """Each test gets its own fundamentals disk cache (never the repo's data_cache)."""
+    from app.data import fundamentals
+
+    monkeypatch.setattr(fundamentals, "_FUNDAMENTALS_CACHE_DIR", tmp_path / "fundamentals_cache")

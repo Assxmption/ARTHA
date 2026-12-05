@@ -93,6 +93,53 @@ class SentimentResult:
         }
 
 
+# ── Method availability ───────────────────────────────────────────────────────
+
+def _module_installed(name: str) -> bool:
+    """True if ``name`` is importable, checked without importing it."""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def finbert_deps_installed() -> bool:
+    """True when FinBERT's runtime dependencies (transformers + torch) are
+    installed.  This is a cheap check that does not load the ~438MB model."""
+    return _module_installed("transformers") and _module_installed("torch")
+
+
+def finbert_available() -> bool:
+    """Whether the ensemble will actually use FinBERT.
+
+    False when the dependencies are missing, or when the shared scorer has
+    already tried to load the model and failed (e.g. no network for the
+    first-time download).  True otherwise; the model itself is loaded lazily
+    on first scoring.
+    """
+    if not finbert_deps_installed():
+        return False
+    if _ensemble is not None and _ensemble._finbert._load_failed:
+        return False
+    return True
+
+
+def vader_available() -> bool:
+    """Whether the VADER lexicon scorer is installed (else keyword fallback)."""
+    if _ensemble is not None:
+        return _ensemble._vader._vader is not None
+    return _module_installed("vaderSentiment")
+
+
+def sentiment_method_label() -> str:
+    """Human-readable name of the scoring method this process will use."""
+    if finbert_available():
+        return "FinBERT + VADER ensemble" if vader_available() else "FinBERT + keyword ensemble"
+    return "VADER only" if vader_available() else "keyword fallback"
+
+
 # ── FinBERT Scorer ────────────────────────────────────────────────────────────
 
 class _FinBERTScorer:
@@ -111,6 +158,10 @@ class _FinBERTScorer:
 
     def _ensure_loaded(self):
         if self._loaded or self._load_failed:
+            return
+        if not finbert_deps_installed():
+            logger.info("transformers/torch not installed — sentiment uses VADER only")
+            self._load_failed = True
             return
         try:
             from transformers import (

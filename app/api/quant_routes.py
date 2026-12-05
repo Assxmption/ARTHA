@@ -535,39 +535,66 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
     with _narrative_guard:
         lock = _narrative_locks.setdefault(key, threading.Lock())
 
+    # Starlette runs each next() of a sync generator in a fresh copy of the
+    # request context, so a ContextVar set in one step and reset in a later
+    # one raises "Token was created in a different Context". All the work
+    # therefore runs in one worker thread, inside one copy of this request's
+    # context (which carries the Kite caller set by the middleware in
+    # app/main.py); use_keys is set and reset there, and the generator only
+    # relays chunks.
+    import contextvars
+    import queue
+
+    request_ctx = contextvars.copy_context()
+    chunks: "queue.Queue[object]" = queue.Queue()
+    done = object()
+
+    def work():
+        try:
+            with lock, use_keys(access.keys):
+                hit = _narrative_cache.get(key)      # another request may have just generated it
+                if hit and time.time() - hit[0] < _NARRATIVE_TTL_S:
+                    chunks.put(hit[1])
+                    return
+                text = ""
+                try:
+                    rows = get_full_fundamentals(symbol)
+                    if not rows:
+                        chunks.put(f"No fundamental data found for {symbol}.")
+                        return
+                    store = _shared_fact_store()
+                    job_id = f"ui_fund_{symbol}_{int(time.time())}"
+                    for row in rows:
+                        row.job_id = job_id
+                    store.put_facts(rows)
+                    for chunk in stream_fundamentals_narrative(symbol, job_id, store, rows):
+                        text += chunk
+                        chunks.put(chunk)
+                except Exception as e:
+                    logger.error("Error streaming fundamentals narrative for %s: %s", symbol, type(e).__name__)
+                    chunks.put("\n\n*Error generating narrative.*")
+                    return
+                if text and "*Error generating narrative.*" not in text:
+                    _narrative_cache[key] = (time.time(), text)
+                    if len(_narrative_cache) > 500:     # bounded: drop the oldest entries
+                        for k, _ in sorted(_narrative_cache.items(), key=lambda kv: kv[1][0])[:100]:
+                            _narrative_cache.pop(k, None)
+        finally:
+            chunks.put(done)
+
     def generator():
         # Yield immediately so the frontend replaces its spinner with the stream.
         yield f"*Compiling financial statements and retrieving row-level metrics for {symbol}...*\n\n"
-        with lock, use_keys(access.keys):
-            hit = _narrative_cache.get(key)      # another request may have just generated it
-            if hit and time.time() - hit[0] < _NARRATIVE_TTL_S:
-                yield hit[1]
+        # If the client disconnects, the worker still finishes and caches the
+        # narrative, so the quota already spent is not wasted.
+        threading.Thread(target=request_ctx.run, args=(work,), daemon=True,
+                         name=f"narrative-{symbol}").start()
+        while True:
+            item = chunks.get()
+            if item is done:
                 return
-            text = ""
-            try:
-                rows = get_full_fundamentals(symbol)
-                if not rows:
-                    yield f"No fundamental data found for {symbol}."
-                    return
-                store = _shared_fact_store()
-                job_id = f"ui_fund_{symbol}_{int(time.time())}"
-                for row in rows:
-                    row.job_id = job_id
-                store.put_facts(rows)
-                for chunk in stream_fundamentals_narrative(symbol, job_id, store, rows):
-                    text += chunk
-                    yield chunk
-            except Exception as e:
-                logger.error("Error streaming fundamentals narrative for %s: %s", symbol, type(e).__name__)
-                yield "\n\n*Error generating narrative.*"
-                return
-            if text and "*Error generating narrative.*" not in text:
-                _narrative_cache[key] = (time.time(), text)
-                if len(_narrative_cache) > 500:     # bounded: drop the oldest entries
-                    for k, _ in sorted(_narrative_cache.items(), key=lambda kv: kv[1][0])[:100]:
-                        _narrative_cache.pop(k, None)
+            yield item
 
-    # A synchronous generator runs in a threadpool, so the event loop never blocks.
     return StreamingResponse(generator(), media_type="text/plain", headers={"X-Narrative-Cache": "miss"})
 
 def get_fundamentals_narrative(symbol: str):

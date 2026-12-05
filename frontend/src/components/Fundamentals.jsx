@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useRememberSymbol } from '../lib/activeSymbol';
-import { FileText, ArrowLeft, Loader2, AlertTriangle, ChevronRight, Activity, TrendingUp, Search } from 'lucide-react';
+import { FileText, ArrowLeft, Loader2, AlertTriangle, ChevronRight, Activity, Search } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { apiFetch } from '../lib/api';
 
@@ -164,13 +164,6 @@ export default function Fundamentals() {
                 >
                   {narrative}
                 </ReactMarkdown>
-                
-                <div className="mt-8 p-4 bg-surface-container-low border-l-2 border-primary">
-                  <h4 className="font-ui text-[10px] uppercase tracking-widest text-on-surface mb-2 flex items-center gap-2"><TrendingUp size={12}/> Quant Note</h4>
-                  <p className="text-xs text-on-surface-variant m-0 font-body">
-                    The current print aligns with a statistical regime shift detected in the volatility surface. Margin compression is heavily monitored by the automated engine.
-                  </p>
-                </div>
               </article>
             )}
           </div>
