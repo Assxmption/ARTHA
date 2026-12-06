@@ -48,7 +48,23 @@ read -r -p "Your .dev domain (e.g. artha-yourname.dev): " DOMAIN
 DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"
 [[ "$DOMAIN" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || { echo "That doesn't look like a domain." >&2; exit 1; }
 read -r -s -p "Supabase Session pooler connection string (hidden, port 5432): " DB; echo
-[[ "$DB" == postgres*://*:5432/* ]] || { echo "Expected a postgresql://...:5432/... session-pooler string." >&2; exit 1; }
+# Trim whitespace, line breaks and surrounding quotes a paste can bring along.
+DB="$(printf '%s' "$DB" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+# Explain a rejection without ever printing the password.
+safe="$(printf '%s' "$DB" | sed -E 's#(://[^:/@]+):[^@]*@#\1:***@#')"
+if [[ -z "$DB" ]]; then
+  echo "Nothing was pasted. Copy it from Supabase -> Connect -> Session pooler." >&2; exit 1
+elif [[ "$DB" != postgres*://* ]]; then
+  echo "It doesn't start with postgresql:// (it starts: ${safe:0:16}...)." >&2; exit 1
+elif [[ "$DB" == *:6543/* ]]; then
+  echo "That's the Transaction pooler (port 6543). Use the Session pooler (port 5432) on the same page." >&2; exit 1
+elif [[ "$DB" == *"[YOUR-PASSWORD]"* ]]; then
+  echo "Replace [YOUR-PASSWORD] with your database password first." >&2; exit 1
+elif [[ "$DB" == *"@db."*".supabase.co"* ]]; then
+  echo "That's the direct connection (IPv6-only on the free plan). Use the Session pooler: its host ends in pooler.supabase.com." >&2; exit 1
+elif [[ "$DB" != *@*:5432/* ]]; then
+  echo "Expected ...@<host>:5432/<database>; got: $safe" >&2; exit 1
+fi
 [[ "$DB" == *sslmode=* ]] || DB="${DB}$([[ "$DB" == *\?* ]] && echo '&' || echo '?')sslmode=require"
 if [[ -z "$ADMIN" ]]; then
   read -r -p "Operator (admin) email(s), comma-separated: " ADMIN
