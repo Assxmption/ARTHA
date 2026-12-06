@@ -47,9 +47,29 @@ ADMIN="$(val ADMIN_EMAILS .env)"
 read -r -p "Your .dev domain (e.g. artha-yourname.dev): " DOMAIN
 DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN%%/*}"
 [[ "$DOMAIN" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || { echo "That doesn't look like a domain." >&2; exit 1; }
-read -r -s -p "Supabase Session pooler connection string (hidden, port 5432): " DB; echo
+echo "Supabase Session pooler connection string:"
+echo "  Copy it (with your real password) to the clipboard, then just press Enter here."
+echo "  (Or paste it at the hidden prompt; some terminals paste twice, the clipboard avoids that.)"
+read -r -s -p "  [Enter = use clipboard] " DB; echo
+FROM_CLIPBOARD=0
+if [[ -z "$DB" ]] && command -v pbpaste >/dev/null; then
+  DB="$(pbpaste)"; FROM_CLIPBOARD=1
+fi
 # Trim whitespace, line breaks and surrounding quotes a paste can bring along.
 DB="$(printf '%s' "$DB" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+# A doubled paste (the same string twice): keep one copy.
+half=$(( ${#DB} / 2 ))
+if (( ${#DB} % 2 == 0 && half > 0 )) && [[ "${DB:0:half}" == "${DB:half}" ]]; then DB="${DB:0:half}"; fi
+# Percent-encode the password: an '@', ':' or '/' in it would otherwise break the URL.
+if [[ "$DB" == postgres*://*@* ]]; then
+  DB="$(DB="$DB" python3 -c '
+import os, urllib.parse as u
+v = os.environ["DB"]
+scheme, rest = v.split("://", 1)
+cred, host = rest.rsplit("@", 1)          # the host part never contains "@"
+user, _, pw = cred.partition(":")
+print(f"{scheme}://{user}:{u.quote(u.unquote(pw), safe=str())}@{host}")')"
+fi
 # Explain a rejection without ever printing the password.
 safe="$(printf '%s' "$DB" | sed -E 's#(://[^:/@]+):[^@]*@#\1:***@#')"
 if [[ -z "$DB" ]]; then
@@ -68,6 +88,8 @@ elif [[ "$DB" != *@*:5432/* ]]; then
   echo "Expected ...@<host>:5432/<database>; got: $safe" >&2; exit 1
 fi
 [[ "$DB" == *sslmode=* ]] || DB="${DB}$([[ "$DB" == *\?* ]] && echo '&' || echo '?')sslmode=require"
+echo "  Using: $safe"
+if (( FROM_CLIPBOARD )); then pbcopy < /dev/null; echo "  (clipboard cleared)"; fi
 if [[ -z "$ADMIN" ]]; then
   read -r -p "Operator (admin) email(s), comma-separated: " ADMIN
 fi
