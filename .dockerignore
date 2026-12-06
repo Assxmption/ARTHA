@@ -30,7 +30,8 @@ data_cache/mcx/*
 
 # Not needed in the image
 docs/obsidian/
-scripts/
+scripts/*
+!scripts/run_multi_strategy_backtest.py
 tests/
 site_brief/
 

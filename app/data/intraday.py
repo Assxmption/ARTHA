@@ -97,7 +97,7 @@ def _f(v) -> Optional[float]:
 
 def get_quote(symbol: str) -> dict:
     """Live quote (Kite) or delayed snapshot (Yahoo), normalised."""
-    key = symbol.upper()
+    key = f"{kite.data_tier()}:{symbol.upper()}"     # operator (Kite) and public caches never mix
     with _quote_lock:
         hit = _quote_cache.get(key)
         if hit and time.monotonic() - hit[0] < _QUOTE_TTL_S:
@@ -174,15 +174,17 @@ TICKER_INDICES = (
     ("SENSEX", "BSE:SENSEX", "^BSESN"),
     ("INDIA VIX", "NSE:INDIA VIX", "^INDIAVIX"),
 )
-_ticker_cache: dict = {"at": 0.0, "body": None}
+_ticker_cache: dict = {}   # data tier -> {"at": monotonic, "body": dict}
 _TICKER_TTL_S = 5.0
 
 
 def get_index_ticker() -> dict:
     """Live index levels for the top bar: one Kite quote call, else Yahoo (delayed)."""
+    tier = kite.data_tier()
     with _quote_lock:
-        if _ticker_cache["body"] and time.monotonic() - _ticker_cache["at"] < _TICKER_TTL_S:
-            return _ticker_cache["body"]
+        hit = _ticker_cache.get(tier)
+        if hit and time.monotonic() - hit["at"] < _TICKER_TTL_S:
+            return hit["body"]
 
     items: list[dict] = []
     source = None
@@ -231,5 +233,5 @@ def get_index_ticker() -> dict:
         "as_of": now.isoformat(timespec="seconds"),
     }
     with _quote_lock:
-        _ticker_cache.update(at=time.monotonic(), body=body)
+        _ticker_cache[tier] = {"at": time.monotonic(), "body": body}
     return body

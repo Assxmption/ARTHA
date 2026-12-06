@@ -32,6 +32,8 @@ import os
 import secrets
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -125,9 +127,99 @@ class KiteSession:
         return _session_trading_day(created) == _session_trading_day(now)
 
 
+# ── Session storage: Postgres in production, a 0600 file locally ─────────────────
+
+_db_cache: dict = {"at": 0.0, "session": None}
+_DB_CACHE_S = 30.0
+
+
+def _use_db(path: Optional[Path]) -> bool:
+    """The database holds the session when Postgres is configured and no explicit
+    file was asked for (tests and local runs keep using the file)."""
+    if path is not None:
+        return False
+    from app import db
+
+    return db.is_postgres_configured()
+
+
+def _fernet():
+    key = os.getenv("KITE_SESSION_KEY", "").strip()
+    if not key:
+        raise KiteError("KITE_SESSION_KEY is not set; refusing to store the Kite token unencrypted")
+    from cryptography.fernet import Fernet
+
+    return Fernet(key.encode())
+
+
+def _db_load() -> Optional[KiteSession]:
+    now = time.monotonic()
+    if now - _db_cache["at"] < _DB_CACHE_S:
+        return _db_cache["session"]
+    from app import db
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT user_id, created_at, token_enc FROM kite_session WHERE id = 1")
+            return cur.fetchone()
+
+    row = db.get_pool().run(q)
+    session = None
+    if row:
+        try:
+            token = _fernet().decrypt(row[2].encode()).decode()
+            session = KiteSession(token, row[0], row[1])
+        except Exception as e:
+            logger.warning("Stored Kite session could not be decrypted (%s); login required", type(e).__name__)
+    _db_cache.update(at=now, session=session)
+    return session
+
+
+def _db_save(session: KiteSession) -> None:
+    from app import db
+
+    token_enc = _fernet().encrypt(session.access_token.encode()).decode()
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO kite_session (id, user_id, created_at, token_enc, updated_at) "
+                "VALUES (1, %s, %s, %s, now()) ON CONFLICT (id) DO UPDATE SET user_id = excluded.user_id, "
+                "created_at = excluded.created_at, token_enc = excluded.token_enc, updated_at = now()",
+                (session.user_id, session.created_at, token_enc),
+            )
+
+    db.get_pool().run(q)
+    _db_cache.update(at=time.monotonic(), session=session)
+
+
+def _db_clear() -> None:
+    from app import db
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM kite_session WHERE id = 1")
+
+    db.get_pool().run(q)
+    _db_cache.update(at=time.monotonic(), session=None)
+
+
 def load_session(path: Optional[Path] = None) -> Optional[KiteSession]:
-    path = path or SESSION_FILE
     env_token = os.getenv("KITE_ACCESS_TOKEN", "").strip()
+    if _use_db(path):
+        try:
+            session = _db_load()
+        except Exception as e:
+            logger.warning("Could not read the Kite session from the database: %s", type(e).__name__)
+            session = None
+        if session is not None:
+            if session.is_current():
+                return session
+            logger.info("Stored Kite session is from a previous trading day; login required")
+        if env_token:
+            return KiteSession(env_token, os.getenv("KITE_USER_ID", ""), datetime.now(IST).isoformat())
+        return None
+    path = path or SESSION_FILE
     if path.exists():
         try:
             raw = json.loads(path.read_text())
@@ -145,6 +237,9 @@ def load_session(path: Optional[Path] = None) -> Optional[KiteSession]:
 
 
 def save_session(session: KiteSession, path: Optional[Path] = None) -> None:
+    if _use_db(path):
+        _db_save(session)
+        return
     path = path or SESSION_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
@@ -154,6 +249,9 @@ def save_session(session: KiteSession, path: Optional[Path] = None) -> None:
 
 
 def clear_session(path: Optional[Path] = None) -> None:
+    if _use_db(path):
+        _db_clear()
+        return
     path = path or SESSION_FILE
     if path.exists():
         path.unlink()
@@ -193,10 +291,20 @@ def login_url() -> tuple[str, str]:
         raise KiteError("KITE_API_KEY / KITE_API_SECRET are not set")
     state = secrets.token_urlsafe(24)
     now = time.time()
-    with _state_lock:
-        states = {s: t for s, t in _load_states().items() if now - t <= _STATE_TTL_S}
-        states[state] = now
-        _save_states(states)
+    if _use_db(None):
+        from app import db
+
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM kite_oauth_state WHERE issued_at < %s", (now - _STATE_TTL_S,))
+                cur.execute("INSERT INTO kite_oauth_state (state, issued_at) VALUES (%s, %s)", (state, now))
+
+        db.get_pool().run(q)
+    else:
+        with _state_lock:
+            states = {s: t for s, t in _load_states().items() if now - t <= _STATE_TTL_S}
+            states[state] = now
+            _save_states(states)
     params = {"v": "3", "api_key": _api_key(), "redirect_params": urlencode({"state": state})}
     return f"{LOGIN_URL}?{urlencode(params)}", state
 
@@ -205,10 +313,22 @@ def consume_state(state: Optional[str]) -> bool:
     """Single-use CSRF check for the redirect callback."""
     if not state:
         return False
-    with _state_lock:
-        states = _load_states()
-        issued = states.pop(state, None)
-        _save_states(states)
+    if _use_db(None):
+        from app import db
+
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM kite_oauth_state WHERE state = %s AND user_id IS NULL RETURNING issued_at",
+                            (state,))
+                row = cur.fetchone()
+                return row[0] if row else None
+
+        issued = db.get_pool().run(q)
+    else:
+        with _state_lock:
+            states = _load_states()
+            issued = states.pop(state, None)
+            _save_states(states)
     return issued is not None and time.time() - issued <= _STATE_TTL_S
 
 
@@ -243,7 +363,7 @@ def exchange_request_token(request_token: str, http: Optional[httpx.Client] = No
     return session
 
 
-def _json_or_error(resp: httpx.Response) -> dict:
+def _json_or_error(resp: httpx.Response, on_token_error=None) -> dict:
     try:
         body = resp.json()
     except ValueError:
@@ -252,7 +372,7 @@ def _json_or_error(resp: httpx.Response) -> dict:
         etype = body.get("error_type", "")
         message = body.get("message", f"HTTP {resp.status_code}")
         if etype == "TokenException" or resp.status_code == 403:
-            clear_session()
+            (on_token_error or clear_session)()
             raise KiteNotConnected(f"Kite session invalid or expired: {message}")
         raise KiteError(f"Kite {etype or 'error'}: {message}")
     return body
@@ -263,24 +383,45 @@ def _json_or_error(resp: httpx.Response) -> dict:
 class KiteClient:
     """Thin read-only client. Construct via `get_client()`."""
 
-    def __init__(self, session: KiteSession, http: Optional[httpx.Client] = None):
+    def __init__(self, session: KiteSession, http: Optional[httpx.Client] = None,
+                 api_key: Optional[str] = None, owner: Optional[str] = None):
+        """``owner`` None = the operator (server keys); otherwise a visitor's user id,
+        with *their* api_key. A visitor's client never carries the operator's key."""
         self.session = session
         self.http = http or httpx.Client(timeout=20)
+        self.owner = owner
+        if owner is None:
+            self.api_key = api_key or _api_key()
+            self._limiters = (_quote_limiter, _historical_limiter, _default_limiter)
+        else:
+            if not api_key:
+                raise KiteError("A visitor's Kite client needs the visitor's own API key")
+            self.api_key = api_key
+            # Each Kite app has its own rate limits; don't share the operator's buckets.
+            self._limiters = (_RateLimiter(1.0), _RateLimiter(3.0), _RateLimiter(8.0))
 
     @property
     def _headers(self) -> dict:
         return {
             "X-Kite-Version": "3",
-            "Authorization": f"token {_api_key()}:{self.session.access_token}",
+            "Authorization": f"token {self.api_key}:{self.session.access_token}",
         }
 
-    def _get(self, path: str, params=None, limiter: _RateLimiter = _default_limiter) -> dict:
-        limiter.wait()
+    def _token_error(self) -> None:
+        if self.owner is None:
+            clear_session()
+        else:
+            from app.data import kite_users
+
+            kite_users.clear_user_session(self.owner)
+
+    def _get(self, path: str, params=None, limiter: Optional[_RateLimiter] = None) -> dict:
+        (limiter or self._limiters[2]).wait()
         try:
             resp = self.http.get(f"{API_ROOT}{path}", headers=self._headers, params=params)
         except httpx.HTTPError as e:
             raise KiteError(f"Kite unreachable: {e}") from e
-        return _json_or_error(resp)
+        return _json_or_error(resp, on_token_error=self._token_error)
 
     def profile(self) -> dict:
         data = self._get("/user/profile")["data"]
@@ -294,12 +435,12 @@ class KiteClient:
         out: dict = {}
         for i in range(0, len(keys), 500):
             chunk = keys[i : i + 500]
-            out.update(self._get("/quote", params=[("i", k) for k in chunk], limiter=_quote_limiter)["data"])
+            out.update(self._get("/quote", params=[("i", k) for k in chunk], limiter=self._limiters[0])["data"])
         return out
 
     def ltp(self, instruments: Iterable[str]) -> dict[str, float]:
         keys = list(instruments)
-        data = self._get("/quote/ltp", params=[("i", k) for k in keys], limiter=_quote_limiter)["data"]
+        data = self._get("/quote/ltp", params=[("i", k) for k in keys], limiter=self._limiters[0])["data"]
         return {k: float(v["last_price"]) for k, v in data.items()}
 
     # Instruments ------------------------------------------------------------
@@ -309,10 +450,10 @@ class KiteClient:
         cache = INSTRUMENTS_DIR / f"{exchange}_{_session_trading_day()}.csv"
         if cache.exists():
             return pd.read_csv(cache, dtype={"instrument_token": int})
-        _default_limiter.wait()
+        self._limiters[2].wait()
         resp = self.http.get(f"{API_ROOT}/instruments/{exchange}", headers=self._headers)
         if resp.status_code != 200:
-            _json_or_error(resp)
+            _json_or_error(resp, on_token_error=self._token_error)
         frame = pd.read_csv(io.StringIO(resp.text), dtype={"instrument_token": int})
         frame.to_csv(cache, index=False)
         for old in INSTRUMENTS_DIR.glob(f"{exchange}_*.csv"):
@@ -351,7 +492,7 @@ class KiteClient:
                     "to": chunk_end.strftime("%Y-%m-%d %H:%M:%S"),
                     "oi": int(oi),
                 },
-                limiter=_historical_limiter,
+                limiter=self._limiters[1],
             )
             rows.extend(body["data"]["candles"])
             cursor = chunk_end + timedelta(seconds=1)
@@ -367,9 +508,99 @@ _client_lock = threading.Lock()
 _client: Optional[KiteClient] = None
 
 
-def get_client() -> KiteClient:
-    """Client bound to today's session; raises KiteNotConnected if none."""
+# ── Who may see Kite data, and through whose account ──────────────────────────
+# Kite Connect is licensed for personal use: one account's market data must not
+# be shown to anyone else. Every API request runs as one of:
+#   * the operator  -> the server's Kite app and session (KITE_API_KEY);
+#   * a visitor     -> that visitor's OWN Kite app and session, if they connected
+#                      one (app/data/kite_users.py); never the operator's;
+#   * the public    -> no Kite at all; callers fall back to labelled delayed data.
+# The middleware in app/main.py sets the caller per request. In the web server the
+# default is "public", so anything not explicitly scoped (e.g. a thread started
+# from a request) can never reach the operator's account; the operator's own
+# background engines enter ``operator_scope()``. Outside the server (scripts, a
+# REPL on the operator's own machine) the default is the operator.
+
+@dataclass(frozen=True)
+class Caller:
+    kind: str                       # "operator" | "user" | "public"
+    user_id: Optional[str] = None
+
+
+OPERATOR = Caller("operator")
+PUBLIC = Caller("public")
+_caller: ContextVar[Optional[Caller]] = ContextVar("artha_kite_caller", default=None)
+_server_mode = False
+
+
+def enable_server_mode() -> None:
+    """Called by app.main: unscoped code in the web server is treated as public."""
+    global _server_mode
+    _server_mode = True
+
+
+def current_caller() -> Caller:
+    c = _caller.get()
+    if c is not None:
+        return c
+    return PUBLIC if _server_mode else OPERATOR
+
+
+def live_data_allowed() -> bool:
+    """True only for the operator (used for operator-sourced data such as paper fills)."""
+    return current_caller().kind == "operator"
+
+
+def is_operator() -> bool:
+    return current_caller().kind == "operator"
+
+
+def data_tier() -> str:
+    """Cache-key component: data fetched through one account is never served to another."""
+    c = current_caller()
+    if c.kind == "operator":
+        return "operator"
+    if c.kind == "user" and c.user_id:
+        from app.data import kite_users
+
+        if kite_users.has_current_session(c.user_id):
+            return f"user:{c.user_id}"
+    return "public"
+
+
+@contextmanager
+def caller_scope(caller):
+    """Run a block as a given caller. Accepts a Caller, or a bool (True = operator)."""
+    if isinstance(caller, bool):
+        caller = OPERATOR if caller else PUBLIC
+    token = _caller.set(caller)
+    try:
+        yield
+    finally:
+        _caller.reset(token)
+
+
+def operator_scope():
+    return caller_scope(OPERATOR)
+
+
+def get_client(reference: bool = False) -> KiteClient:
+    """Client bound to today's session; raises KiteNotConnected if none.
+
+    The client belongs to the current caller (see ``current_caller``): the
+    operator's, a visitor's own, or none (KiteNotConnected, on which every caller
+    already falls back to the labelled delayed path). The operator's client is
+    never returned to anyone but the operator. ``reference`` is accepted for
+    compatibility and no longer widens access.
+    """
     global _client
+    c = current_caller()
+    if c.kind == "user" and c.user_id:
+        from app.data import kite_users
+
+        return kite_users.client_for(c.user_id)          # their own app + session, or KiteNotConnected
+    if c.kind != "operator":
+        raise KiteNotConnected("Connect your own Kite account in Settings for live data")
     if not is_configured():
         raise KiteNotConnected("Kite API key/secret not configured")
     with _client_lock:

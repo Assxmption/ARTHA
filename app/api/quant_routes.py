@@ -15,6 +15,7 @@ Endpoints:
 
 import json
 import logging
+import threading
 
 import pandas as pd
 from pathlib import Path
@@ -318,7 +319,9 @@ async def get_regime():
     """
     import time as _time
     
-    cache_key = "_regime_cache"
+    from app.data import kite as _kite
+
+    cache_key = f"_regime_cache_{_kite.data_tier()}"   # Kite-based result stays with the operator
     cache_ttl = 4 * 3600  # 4 hours
     
     # Check cache
@@ -465,6 +468,24 @@ def get_fundamentals(symbol: str):
 # Shared narrative cache: a narrative is generated once per symbol per IST day
 # and served to every visitor, so page views never spend LLM quota twice.
 _NARRATIVE_TTL_S = 12 * 3600
+
+_fact_store = None
+_fact_store_lock = threading.Lock()
+
+
+def _shared_fact_store():
+    """One FactStore per process. Creating one per request opened a new
+    Postgres pool (and re-ran DDL) on every narrative call."""
+    global _fact_store
+    if _fact_store is None:
+        with _fact_store_lock:
+            if _fact_store is None:
+                from app.factstore.store import FactStore
+
+                _fact_store = FactStore()
+    return _fact_store
+
+
 _narrative_cache: dict[str, tuple[float, str]] = {}
 _narrative_locks: dict[str, "threading.Lock"] = {}
 _narrative_guard = __import__("threading").Lock()
@@ -487,7 +508,6 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
 
     from app.agents.fundamentals_agent import stream_fundamentals_narrative
     from app.data.fundamentals import get_full_fundamentals
-    from app.factstore.store import FactStore
     from app.llm.keys import KeyFormatError, LLMKeyRequired, keys_from_headers, resolve_access, use_keys
 
     symbol = symbol.upper().strip()
@@ -515,45 +535,71 @@ def stream_fundamentals_narrative_route(symbol: str, request: Request, user=Depe
     with _narrative_guard:
         lock = _narrative_locks.setdefault(key, threading.Lock())
 
+    # Starlette runs each next() of a sync generator in a fresh copy of the
+    # request context, so a ContextVar set in one step and reset in a later
+    # one raises "Token was created in a different Context". All the work
+    # therefore runs in one worker thread, inside one copy of this request's
+    # context (which carries the Kite caller set by the middleware in
+    # app/main.py); use_keys is set and reset there, and the generator only
+    # relays chunks.
+    import contextvars
+    import queue
+
+    request_ctx = contextvars.copy_context()
+    chunks: "queue.Queue[object]" = queue.Queue()
+    done = object()
+
+    def work():
+        try:
+            with lock, use_keys(access.keys):
+                hit = _narrative_cache.get(key)      # another request may have just generated it
+                if hit and time.time() - hit[0] < _NARRATIVE_TTL_S:
+                    chunks.put(hit[1])
+                    return
+                text = ""
+                try:
+                    rows = get_full_fundamentals(symbol)
+                    if not rows:
+                        chunks.put(f"No fundamental data found for {symbol}.")
+                        return
+                    store = _shared_fact_store()
+                    job_id = f"ui_fund_{symbol}_{int(time.time())}"
+                    for row in rows:
+                        row.job_id = job_id
+                    store.put_facts(rows)
+                    for chunk in stream_fundamentals_narrative(symbol, job_id, store, rows):
+                        text += chunk
+                        chunks.put(chunk)
+                except Exception as e:
+                    logger.error("Error streaming fundamentals narrative for %s: %s", symbol, type(e).__name__)
+                    chunks.put("\n\n*Error generating narrative.*")
+                    return
+                if text and "*Error generating narrative.*" not in text:
+                    _narrative_cache[key] = (time.time(), text)
+                    if len(_narrative_cache) > 500:     # bounded: drop the oldest entries
+                        for k, _ in sorted(_narrative_cache.items(), key=lambda kv: kv[1][0])[:100]:
+                            _narrative_cache.pop(k, None)
+        finally:
+            chunks.put(done)
+
     def generator():
         # Yield immediately so the frontend replaces its spinner with the stream.
         yield f"*Compiling financial statements and retrieving row-level metrics for {symbol}...*\n\n"
-        with lock, use_keys(access.keys):
-            hit = _narrative_cache.get(key)      # another request may have just generated it
-            if hit and time.time() - hit[0] < _NARRATIVE_TTL_S:
-                yield hit[1]
+        # If the client disconnects, the worker still finishes and caches the
+        # narrative, so the quota already spent is not wasted.
+        threading.Thread(target=request_ctx.run, args=(work,), daemon=True,
+                         name=f"narrative-{symbol}").start()
+        while True:
+            item = chunks.get()
+            if item is done:
                 return
-            text = ""
-            try:
-                rows = get_full_fundamentals(symbol)
-                if not rows:
-                    yield f"No fundamental data found for {symbol}."
-                    return
-                store = FactStore()
-                job_id = f"ui_fund_{symbol}_{int(time.time())}"
-                for row in rows:
-                    row.job_id = job_id
-                store.put_facts(rows)
-                for chunk in stream_fundamentals_narrative(symbol, job_id, store, rows):
-                    text += chunk
-                    yield chunk
-            except Exception as e:
-                logger.error("Error streaming fundamentals narrative for %s: %s", symbol, type(e).__name__)
-                yield "\n\n*Error generating narrative.*"
-                return
-            if text and "*Error generating narrative.*" not in text:
-                _narrative_cache[key] = (time.time(), text)
-                if len(_narrative_cache) > 500:     # bounded: drop the oldest entries
-                    for k, _ in sorted(_narrative_cache.items(), key=lambda kv: kv[1][0])[:100]:
-                        _narrative_cache.pop(k, None)
+            yield item
 
-    # A synchronous generator runs in a threadpool, so the event loop never blocks.
     return StreamingResponse(generator(), media_type="text/plain", headers={"X-Narrative-Cache": "miss"})
 
 def get_fundamentals_narrative(symbol: str):
     """Generate LLM narrative for a specific symbol's fundamentals."""
     from app.data.fundamentals import get_full_fundamentals
-    from app.factstore.store import FactStore
     from app.agents.fundamentals_agent import narrate_fundamentals
     import time
     
@@ -564,7 +610,7 @@ def get_fundamentals_narrative(symbol: str):
             
         # Run the LLM narrator model
         try:
-            store = FactStore()
+            store = _shared_fact_store()
             job_id = f"ui_fund_{symbol.upper()}_{int(time.time())}"
             # Assign job_id to rows so citations can be validated
             for row in rows:

@@ -14,6 +14,10 @@ from app.data import nse_calendar as cal
 from app.quant import paper_book as pb
 from app.quant import paper_report as pr
 
+import pytest as _pytest
+
+pytestmark = _pytest.mark.usefixtures("ledger_backend")
+
 IST = pb.IST
 OPEN_DAY = datetime(2026, 11, 25, 10, 0, tzinfo=IST)   # Wednesday, regular session
 HOLIDAY = datetime(2026, 11, 24, 11, 0, tzinfo=IST)    # Guru Nanak Jayanti
@@ -364,10 +368,10 @@ def test_scheduler_single_owner(tmp_path):
     lock = tmp_path / "s.lock"
     a = pb.PaperScheduler(lambda: None, lock_path=lock)
     b = pb.PaperScheduler(lambda: None, lock_path=lock)
-    assert a._acquire() and not b._acquire()
-    a._lock_fh.close()
-    assert b._acquire()
-    b._lock_fh.close()
+    assert a._leader.acquire() and not b._leader.acquire()
+    a._leader.release()
+    assert b._leader.acquire()
+    b._leader.release()
 
 
 def test_paper_modules_have_no_order_placement_path():

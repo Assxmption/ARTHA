@@ -14,15 +14,17 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import time
 from datetime import datetime, time as dtime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.data import kite
-from app.security.auth import is_admin, optional_user, require_admin
+from app.security.auth import is_admin, optional_user, require_admin, require_user
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/kite", tags=["Kite Connect"])
@@ -49,12 +51,20 @@ _ADMIN_ONLY_FIELDS = ("user_id", "user_name", "exchanges", "session_created_at",
 
 @router.get("/status")
 async def kite_status(user=Depends(optional_user)):
-    body = await _kite_status_body()
-    # The broker account behind this deployment is the operator's business:
-    # visitors only learn whether live data is on.
+    """The operator sees the server's Kite connection. Everyone else sees only
+    whether live data is on *for them*, i.e. their own connected account."""
     if is_admin(user):
-        return body
-    return {k: v for k, v in body.items() if k not in _ADMIN_ONLY_FIELDS}
+        return await _kite_status_body()
+    from app.data import kite_users
+
+    uid = (user or {}).get("sub")
+    if not uid or uid in ("anonymous", "public"):
+        return {"configured": False, "connected": False, "personal": True}
+    try:
+        mine = await run_in_threadpool(kite_users.status_for, uid)
+    except Exception:
+        mine = {"available": False, "configured": False, "connected": False}
+    return {"configured": mine.get("configured", False), "connected": mine.get("connected", False), "personal": True}
 
 
 async def _kite_status_body() -> dict:
@@ -64,8 +74,11 @@ async def _kite_status_body() -> dict:
     if _status_cache["body"] and now - _status_cache["at"] < _STATUS_TTL_S:
         return _status_cache["body"]
     try:
-        client = await run_in_threadpool(kite.get_client)
-        profile = await run_in_threadpool(client.profile)
+        def _operator_profile():
+            with kite.operator_scope():                 # operator-only route (see kite_status)
+                return kite.get_client().profile()
+
+        profile = await run_in_threadpool(_operator_profile)
         body = {"configured": True, "connected": True, "user_id": profile.get("user_id"),
                 "user_name": profile.get("user_name"), "exchanges": profile.get("exchanges"),
                 **_session_window()}
@@ -153,3 +166,100 @@ async def kite_logout(user=Depends(require_admin)):
     kite.clear_session()
     _status_cache.update(at=0.0, body=None)
     return {"connected": False}
+
+
+# ── A visitor's own Kite account ─────────────────────────────────────────────
+# Each visitor registers their own Kite Connect app and logs in to their own
+# Zerodha account. Their requests then use only their key and token; the
+# operator's Kite app is never used for them (app/data/kite_users.py).
+
+class KiteCredentials(BaseModel):
+    api_key: str = Field(..., min_length=6, max_length=64)
+    api_secret: str = Field(..., min_length=6, max_length=64)
+
+
+def _uid(user: dict) -> str:
+    uid = (user or {}).get("sub")
+    if not uid or uid in ("anonymous", "public"):
+        raise HTTPException(401, "Sign in to connect your own Kite account.")
+    return str(uid)
+
+
+def _callback_url(request: Request) -> str:
+    origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+    base = origins[0] if origins else str(request.base_url).rstrip("/")
+    return f"{base.rstrip('/')}/api/kite/user/callback"
+
+
+@router.get("/me")
+async def my_kite(request: Request, user=Depends(require_user)):
+    from app.data import kite_users
+
+    uid = _uid(user)
+    body = await run_in_threadpool(kite_users.status_for, uid)
+    body["redirect_url"] = _callback_url(request)
+    return body
+
+
+@router.put("/me/credentials")
+async def save_my_kite_credentials(creds: KiteCredentials, user=Depends(require_user)):
+    from app.data import kite_users
+
+    uid = _uid(user)
+    try:
+        await run_in_threadpool(kite_users.save_credentials, uid, creds.api_key, creds.api_secret)
+    except kite_users.KiteUsersUnavailable as e:
+        raise HTTPException(503, str(e))
+    except kite.KiteError as e:
+        raise HTTPException(400, str(e))
+    return {"configured": True}
+
+
+@router.post("/me/login-url")
+async def my_kite_login_url(user=Depends(require_user)):
+    from app.data import kite_users
+
+    uid = _uid(user)
+    try:
+        url = await run_in_threadpool(kite_users.login_url_for, uid)
+    except kite_users.KiteUsersUnavailable as e:
+        raise HTTPException(503, str(e))
+    except kite.KiteError as e:
+        raise HTTPException(400, str(e))
+    return {"login_url": url}
+
+
+@router.delete("/me")
+async def forget_my_kite(user=Depends(require_user)):
+    from app.data import kite_users
+
+    uid = _uid(user)
+    try:
+        await run_in_threadpool(kite_users.delete_user, uid)
+    except kite_users.KiteUsersUnavailable as e:
+        raise HTTPException(503, str(e))
+    return {"configured": False, "connected": False}
+
+
+@router.get("/user/callback", response_class=HTMLResponse)
+async def my_kite_callback(
+    request_token: str | None = Query(default=None, max_length=128),
+    status: str | None = Query(default=None, max_length=32),
+    state: str | None = Query(default=None, max_length=128),
+):
+    from app.data import kite_users
+
+    if status != "success" or not request_token:
+        return _page("Kite login not completed", f"Kite returned status: {status or 'missing'}", False)
+    try:
+        uid = await run_in_threadpool(kite_users.consume_user_state, state)
+    except kite_users.KiteUsersUnavailable as e:
+        return _page("Not available here", str(e), False)
+    if not uid:
+        return _page("Login link expired", "Start the Kite login again from ARTHA's Settings.", False)
+    try:
+        session = await run_in_threadpool(kite_users.exchange_for_user, uid, request_token)
+    except kite.KiteError as e:
+        logger.warning("Visitor Kite token exchange failed: %s", type(e).__name__)
+        return _page("Kite login failed", str(e), False)
+    return _page("Connected to Kite", f"Signed in as {session.user_id}. Live data now comes from your own account.", True)
