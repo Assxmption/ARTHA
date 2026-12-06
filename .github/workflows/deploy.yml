@@ -15,6 +15,9 @@ name: Deploy
 on:
   push:
     branches: [main]
+    # Staging / first deploys from a branch before it is merged: push a tag
+    # like deploy-2026-12-06 (workflow_dispatch only works once this file is on main).
+    tags: ['deploy-*']
   workflow_dispatch:
     inputs:
       ref:
