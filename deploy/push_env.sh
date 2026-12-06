@@ -25,9 +25,11 @@ val() {  # first non-empty value of KEY in the given env files
   local f v
   for f in "$@"; do
     [[ -f "$f" ]] || continue
-    v="$(grep -E "^${key}=" "$f" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
-    [[ -n "$v" ]] && { printf '%s' "$v"; return; }
+    # "|| true": a key missing from the file is normal, not an error (set -e).
+    v="$( { grep -E "^${key}=" "$f" || true; } | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+    [[ -n "$v" ]] && { printf '%s' "$v"; return 0; }
   done
+  return 0   # not found: print nothing (and don't trip set -e)
 }
 
 # KEY<TAB>VALUE lines, built in memory (macOS bash 3.2: no associative arrays).
