@@ -287,8 +287,10 @@ One-time setup:
 
 ```bash
 # On your laptop: the identity (private key) never goes on the VM.
-age-keygen -o ~/.config/artha/backup-identity.txt   # prints the public key (age1...)
+age-keygen -o ~/.config/artha/backup-age-key.txt   # prints the public key (age1...)
 # Store a copy of the identity in your password manager.
+# age >= 1.4 makes a post-quantum key (age1pq1..., ~2 KB) by default; the VM runs
+# the pinned age 1.4.0 from provision_vm.sh because Ubuntu's 1.1.1 can't use it.
 
 # A container SAS for the VM (read/add/create/write/delete/list):
 az storage container generate-sas --account-name <acct> --name artha-backups \

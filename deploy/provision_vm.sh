@@ -65,7 +65,7 @@ sysctl -q --system
 log "base packages"
 apt-get update -q
 apt-get install -yq --no-install-recommends \
-  ca-certificates curl gnupg ufw fail2ban unattended-upgrades age python3 jq
+  ca-certificates curl gnupg ufw fail2ban unattended-upgrades python3 jq
 
 # ── Docker Engine + compose plugin (Docker's apt repo) ────────────────────────
 log "docker engine"
@@ -213,6 +213,20 @@ SH
 
 # ── Nightly encrypted backups ─────────────────────────────────────────────────
 log "backups"
+# age from the official release, pinned by sha256 (the digest GitHub lists for
+# the asset). Ubuntu 24.04 ships age 1.1.1, which cannot encrypt to the
+# post-quantum (age1pq1...) keys that age-keygen >= 1.4 generates by default.
+AGE_VERSION=1.4.0
+AGE_SHA256=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+if [[ "$(/usr/local/bin/age --version 2>/dev/null)" != "v$AGE_VERSION" ]]; then
+  tmp="$(mktemp -d)"
+  curl -fsSL -o "$tmp/age.tgz" \
+    "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
+  echo "$AGE_SHA256  $tmp/age.tgz" | sha256sum -c --quiet
+  tar -xzf "$tmp/age.tgz" -C "$tmp"
+  install -m 0755 -o root -g root "$tmp/age/age" /usr/local/bin/age
+  rm -rf "$tmp"
+fi
 install -d -m 0700 /etc/artha /var/backups/artha
 install_if_changed "$SRC_DIR/backup.sh" /usr/local/sbin/artha-backup 0750 root:root >/dev/null
 units_changed=""

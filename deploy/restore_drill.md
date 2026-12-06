@@ -8,7 +8,10 @@ You need: Docker, `age`, the Azure CLI (`az login`, with the *Storage Blob Data
 Reader* role on the storage account), and the age **identity**
 (private key) matching the public key in `/etc/artha/backup-recipients.txt` on
 the VM. The identity must never live on the VM; keep it in your password manager
-and on your laptop at `~/.config/artha/backup-identity.txt` (mode 0600).
+and on your laptop at `~/.config/artha/backup-age-key.txt` (mode 0600).
+Without the Blob Data Reader role, download with the account key instead:
+`export AZURE_STORAGE_KEY="$(az storage account keys list -g artha-rg -n "$ACCT" --query '[0].value' -o tsv)"`
+and drop `--auth-mode login` from step 1.
 
 ## What a backup contains
 
@@ -42,7 +45,7 @@ az storage blob download --auth-mode login --account-name "$ACCT" \
   --container-name artha-backups --name "daily/$F" --file "$DRILL/$F" -o none
 
 # 2. Decrypt and unpack.
-age --decrypt -i ~/.config/artha/backup-identity.txt "$DRILL/$F" | tar -x -C "$DRILL"
+age --decrypt -i ~/.config/artha/backup-age-key.txt "$DRILL/$F" | tar -x -C "$DRILL"
 cat "$DRILL/meta.txt"
 
 # 3. Throwaway Postgres. The VM's pg_dump is 17, and pg_restore must be at
@@ -120,3 +123,9 @@ ssh <vm> artha start app
 
 `--clean` drops and recreates every object in the `artha` schema: be sure the
 backup is the one you want. Use a pg_restore of version 17 or newer.
+
+## Drill log
+
+| Date | File | Restore | Result |
+|---|---|---|---|
+| 2026-12-06 | `daily/artha-2026-12-06.tar.age` (544,507 bytes, 25 tables) | < 1 s | all tables ok (facts 7,431; archive_orders 231) |
