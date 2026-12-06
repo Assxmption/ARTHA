@@ -99,13 +99,9 @@ jobs:
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       HEALTH_PATH: ${{ inputs.health_path || '/api/health/ready' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.build.outputs.sha }}
-          persist-credentials: false
-          sparse-checkout: deploy/remote_deploy.sh
-          sparse-checkout-cone-mode: false
-
+      # The deploy key is locked on the VM to /opt/artha/bin/ssh-gate, which only
+      # runs named deploy commands (ping, login, logout, logs, snapshot, up,
+      # rollback, check, prune). Nothing here gets, or needs, a shell.
       - name: Configure SSH
         env:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -135,16 +131,16 @@ jobs:
             ServerAliveInterval 15
             ServerAliveCountMax 4
           EOF
-          ssh vm true
+          ssh vm ping
 
       - name: Log the VM in to GHCR (job-scoped token)
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | ssh vm docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        run: printf '%s' "$GHCR_TOKEN" | ssh vm login "$GITHUB_ACTOR"
 
       - name: Deploy, wait for readiness, roll back on failure
         run: |
-          remote() { ssh vm bash -s -- "$@" < deploy/remote_deploy.sh; }
+          remote() { ssh vm "$@"; }
 
           # Public HTTPS once DNS points at the VM. Before that Caddy has no
           # certificate, and plain http://<ip> with a Host header only gets
@@ -182,8 +178,7 @@ jobs:
           fi
 
           echo "::error::$TAG is not serving (not ready within 3 minutes, or it never started)"
-          ssh vm docker compose --env-file /opt/artha/tag.env -f /opt/artha/docker-compose.prod.yml \
-            logs --no-color --tail 80 app || true
+          remote logs || true
           if [ -n "$previous" ]; then
             echo "Rolling back to the image that was running ($previous)"
             remote rollback
@@ -199,4 +194,4 @@ jobs:
 
       - name: Log the VM out of GHCR
         if: always()
-        run: ssh vm docker logout ghcr.io || true
+        run: ssh vm logout || true

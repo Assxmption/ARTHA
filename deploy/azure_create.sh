@@ -32,6 +32,10 @@ NSG="${NSG:-artha-nsg}"
 CONTAINER="${CONTAINER:-artha-backups}"
 BUDGET_AMOUNT="${BUDGET_AMOUNT:-5}"
 ALERT_EMAIL="${ALERT_EMAIL:-}"
+# SSH source: your current IP (default), or "Internet" to allow GitHub-hosted
+# deploys. With "Internet", logins are still keys only, and the deploy key is
+# locked to /opt/artha/bin/ssh-gate (see deploy/provision_vm.sh).
+SSH_SOURCE="${SSH_SOURCE:-}"
 TAGS=(app=artha)
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -41,6 +45,7 @@ exists() { "$@" >/dev/null 2>&1; }
 SUB_ID="$(az account show --query id -o tsv)"
 SUB_NAME="$(az account show --query name -o tsv)"
 MY_IP="$(curl -fsS https://api.ipify.org)"
+SSH_FROM="${SSH_SOURCE:-$MY_IP/32}"
 # Globally unique, stable storage-account name derived from the subscription.
 STORAGE="${STORAGE:-artha$(printf '%s' "$SUB_ID" | shasum -a 256 | cut -c1-12)}"
 
@@ -51,7 +56,7 @@ Region       : $LOCATION
 Group        : $RG
 VM           : $VM ($SIZE, Ubuntu 24.04, 64 GB Premium SSD, user '$ADMIN_USER', key $SSH_KEY)
 Public IP    : $IP_NAME (static)
-Firewall     : 22 from $MY_IP only; 80 and 443 from anywhere
+Firewall     : 22 from $SSH_FROM; 80 and 443 from anywhere
 Storage      : $STORAGE / container '$CONTAINER' (private)
 Budget       : ${ALERT_EMAIL:+\$$BUDGET_AMOUNT/month, alerts to $ALERT_EMAIL}${ALERT_EMAIL:-skipped (set ALERT_EMAIL to enable)}
 EOF
@@ -82,9 +87,9 @@ exists az network public-ip show -g "$RG" -n "$IP_NAME" || \
 say "Network security group"
 exists az network nsg show -g "$RG" -n "$NSG" || \
   az network nsg create -g "$RG" -n "$NSG" -l "$LOCATION" --tags "${TAGS[@]}" -o none
-# SSH rule is updated every run, so it follows this machine's current IP.
+# SSH rule is updated every run (follows this machine's IP unless SSH_SOURCE=Internet).
 az network nsg rule create -g "$RG" --nsg-name "$NSG" -n AllowSSHFromAdmin --priority 100 \
-  --access Allow --protocol Tcp --direction Inbound --source-address-prefixes "$MY_IP/32" \
+  --access Allow --protocol Tcp --direction Inbound --source-address-prefixes "$SSH_FROM" \
   --destination-port-ranges 22 -o none
 az network nsg rule create -g "$RG" --nsg-name "$NSG" -n AllowHTTP --priority 110 \
   --access Allow --protocol Tcp --direction Inbound --source-address-prefixes Internet \

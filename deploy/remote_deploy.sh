@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Runs ON THE VM, piped over SSH by .github/workflows/deploy.yml:
-#   ssh vm bash -s -- <command> [args] < deploy/remote_deploy.sh
+# Installed ON THE VM as /opt/artha/bin/artha-deploy (root-owned). The GitHub
+# deploy key can run nothing else: its authorized_keys entry forces
+# /opt/artha/bin/ssh-gate, which only dispatches the commands below.
+#   ssh vm <command> [args]
 #
 # Commands:
+#   ping            succeed (connectivity check)
+#   login USER      docker login to ghcr.io with a token read from stdin
+#   logout          docker logout from ghcr.io
+#   logs            last 80 lines of the app container's log
 #   snapshot        tag the running app image as :previous (local only) and
 #                   print the tag it was deployed as; prints nothing if no app
 #                   container exists (first deploy)
@@ -25,6 +31,20 @@ set_tag() { # atomically rewrite tag.env
 
 cmd="${1:-}"; shift || true
 case "$cmd" in
+  ping)
+    true
+    ;;
+  login)
+    user="${1:?usage: login USER}"
+    [[ "$user" =~ ^[A-Za-z0-9-]{1,39}(\[bot\])?$ ]] || { echo "bad user: $user" >&2; exit 2; }
+    docker login ghcr.io -u "$user" --password-stdin >/dev/null
+    ;;
+  logout)
+    docker logout ghcr.io >/dev/null || true
+    ;;
+  logs)
+    "${COMPOSE[@]}" logs --no-color --tail 80 app || true
+    ;;
   snapshot)
     cid="$("${COMPOSE[@]}" ps -aq app 2>/dev/null | head -n 1 || true)"
     if [[ -n "$cid" ]]; then
@@ -58,7 +78,7 @@ case "$cmd" in
     docker image prune -af --filter "until=240h" >/dev/null
     ;;
   *)
-    echo "usage: $0 snapshot|up TAG|rollback|check PATH|prune" >&2
+    echo "usage: $0 ping|login USER|logout|logs|snapshot|up TAG|rollback|check PATH|prune" >&2
     exit 2
     ;;
 esac

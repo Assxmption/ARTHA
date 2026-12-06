@@ -333,3 +333,23 @@ fact store already supports Postgres via `DATABASE_URL`.
 uv pip compile requirements.txt --universal --python-version 3.12 --generate-hashes -o requirements.lock
 uvx pip-audit -r requirements.lock --no-deps --disable-pip
 ```
+
+### SSH exposure and the deploy key
+
+Port 22 is open to the internet (GitHub-hosted runners deploy over SSH), with:
+- **keys only**: `/etc/ssh/sshd_config.d/10-artha.conf` turns off passwords and root login and allows 3 attempts per connection;
+- **fail2ban and automatic security updates**;
+- **a locked deploy key**: the GitHub key's `authorized_keys` line is
+  `command="/opt/artha/bin/ssh-gate",restrict …`, so it can only run `ping`, `login`, `logout`, `logs`, `snapshot`, `up TAG`, `rollback`, `check PATH` and `prune`. It gets no shell, no PTY and no port forwarding. Every use is logged (`journalctl -t artha-ssh-gate`).
+
+Install or rotate the deploy key with:
+
+```bash
+sudo DEPLOY_PUBKEY="$(cat artha_deploy.pub)" bash ~/artha-deploy/provision_vm.sh
+```
+
+To lock SSH back to one IP, set `SSH_SOURCE=<ip>/32` for `deploy/azure_create.sh` and `SSH_ALLOW_CIDR` for `provision_vm.sh`. GitHub-hosted deploys then stop working.
+
+### Without a registered domain
+
+`<ip-with-dashes>.sslip.io` (e.g. `172-128-33-241.sslip.io`) resolves to the VM's IP with no sign-up, and Caddy gets a Let's Encrypt certificate for it. Use it as `ARTHA_DOMAIN`, in the Kite redirect URLs and in Supabase's allowed redirect URLs until you have a real domain. Switching later means re-running `deploy/push_env.sh` and updating those redirect URLs.

@@ -12,6 +12,9 @@
 #   PG_CLIENT_MAJOR postgresql-client major for backups (default 17; must be
 #                   >= the Supabase server's major version)
 #   SWAP_SIZE_GB    swapfile size (default 2)
+#   DEPLOY_PUBKEY   the GitHub deploy key's public key ("ssh-ed25519 AAAA..."):
+#                   installed for DEPLOY_USER locked to /opt/artha/bin/ssh-gate,
+#                   so it can only run named deploy commands (never a shell)
 set -Eeuo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +30,7 @@ trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
 
 [[ $EUID -eq 0 ]] || die "run as root (sudo)"
 id "$DEPLOY_USER" >/dev/null 2>&1 || die "user $DEPLOY_USER does not exist"
-for f in docker-compose.prod.yml Caddyfile backup.sh artha-backup.service artha-backup.timer; do
+for f in docker-compose.prod.yml Caddyfile backup.sh artha-backup.service artha-backup.timer remote_deploy.sh ssh_gate.sh; do
   [[ -f "$SRC_DIR/$f" ]] || die "missing $SRC_DIR/$f (copy the whole deploy/ directory)"
 done
 # shellcheck source=/dev/null
@@ -236,6 +239,38 @@ fi
 [[ -f /etc/artha/backup-recipients.txt ]] || install -m 0600 -o root -g root /dev/null /etc/artha/backup-recipients.txt
 if [[ -n "$units_changed" ]]; then systemctl daemon-reload; fi
 systemctl enable --now artha-backup.timer >/dev/null
+
+log "ssh: hardening + deploy gate"
+install -d -m 0755 -o root -g root "$ARTHA_DIR/bin"
+install -m 0755 -o root -g root "$SRC_DIR/remote_deploy.sh" "$ARTHA_DIR/bin/artha-deploy"
+install -m 0755 -o root -g root "$SRC_DIR/ssh_gate.sh" "$ARTHA_DIR/bin/ssh-gate"
+cat > /etc/ssh/sshd_config.d/10-artha.conf <<'SSHD'
+# ARTHA: keys only; no root; few attempts per connection.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PubkeyAuthentication yes
+MaxAuthTries 3
+LoginGraceTime 20
+ClientAliveInterval 300
+ClientAliveCountMax 2
+X11Forwarding no
+SSHD
+sshd -t && systemctl reload ssh
+DEPLOY_PUBKEY="${DEPLOY_PUBKEY:-}"
+if [[ -n "$DEPLOY_PUBKEY" ]]; then
+  ak="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/.ssh/authorized_keys"
+  material="$(awk '{print $2}' <<< "$DEPLOY_PUBKEY")"
+  [[ -n "$material" ]] || die "DEPLOY_PUBKEY is not an OpenSSH public key"
+  install -d -m 0700 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$(dirname "$ak")"
+  touch "$ak"
+  # Drop any existing line for this key (restricted or not), then add the locked one.
+  grep -vF "$material" "$ak" > "$ak.tmp" || true
+  printf 'command="%s/bin/ssh-gate",restrict %s\n' "$ARTHA_DIR" "$DEPLOY_PUBKEY" >> "$ak.tmp"
+  install -m 0600 -o "$DEPLOY_USER" -g "$DEPLOY_USER" "$ak.tmp" "$ak"
+  rm -f "$ak.tmp"
+  echo "deploy key locked to $ARTHA_DIR/bin/ssh-gate for $DEPLOY_USER"
+fi
 
 log "done"
 cat <<EOF
