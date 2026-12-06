@@ -58,8 +58,10 @@ elif [[ "$DB" != postgres*://* ]]; then
   echo "It doesn't start with postgresql:// (it starts: ${safe:0:16}...)." >&2; exit 1
 elif [[ "$DB" == *:6543/* ]]; then
   echo "That's the Transaction pooler (port 6543). Use the Session pooler (port 5432) on the same page." >&2; exit 1
-elif [[ "$DB" == *"[YOUR-PASSWORD]"* ]]; then
-  echo "Replace [YOUR-PASSWORD] with your database password first." >&2; exit 1
+elif [[ "$(printf '%s' "$DB" | grep -o 'postgres[a-z]*://' | wc -l | tr -d ' ')" -gt 1 ]]; then
+  echo "That's more than one connection string run together (pasted twice?). Paste it once." >&2; exit 1
+elif [[ "$DB" == *"["*"]"* ]]; then
+  echo "It still has a [PLACEHOLDER] in it (e.g. [YOUR-PASSWORD]); replace it with your database password." >&2; exit 1
 elif [[ "$DB" == *"@db."*".supabase.co"* ]]; then
   echo "That's the direct connection (IPv6-only on the free plan). Use the Session pooler: its host ends in pooler.supabase.com." >&2; exit 1
 elif [[ "$DB" != *@*:5432/* ]]; then
@@ -93,7 +95,7 @@ for i, l in enumerate(lines):
 lines += [k + \"=\" + v for k, v in new.items() if k not in seen]
 p.write_text(chr(10).join(lines) + chr(10))
 p.chmod(0o600)
-empty = [l.split(\"=\")[0] for l in lines if l and not l.startswith(\"#\") and l.endswith(\"=\")]
+empty = [l.split(\"=\")[0] for l in lines if l and not l.startswith(\"#\") and l.split(\"=\", 1)[1:] == [\"\"]]
 print(\"Updated /opt/artha/.env.\", (\"Still empty: \" + \", \".join(empty)) if empty else \"Nothing left empty.\")
 "'
 unset DB PAYLOAD
