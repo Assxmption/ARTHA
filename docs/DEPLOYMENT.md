@@ -265,6 +265,20 @@ workflow manually with `health_path` set to `/api/health`.
 
 ### 9. Uptime monitoring
 
+Built in: `.github/workflows/uptime.yml` runs `deploy/uptime_check.sh` every 15
+minutes against `https://$ARTHA_DOMAIN/api/health/ready` (repository variable).
+Three failed tries 40 s apart, or a TLS certificate within 14 days of expiry,
+open one GitHub issue labelled `uptime` and fail that run, so GitHub emails you
+(keep *Settings → Notifications → Actions* and *Watching* on for this repo).
+While the incident lasts it comments at most every 6 hours; it comments and
+closes the issue on recovery. Try it by hand: Actions → uptime → *Run workflow*,
+or `DRY_RUN=1 DOMAIN=<domain> bash deploy/uptime_check.sh`.
+
+Limits: GitHub runs scheduled workflows only from the default branch, sometimes
+several minutes late, and pauses them after 60 days without repository
+activity. For tighter alerting (every 1 to 5 minutes, SMS or push), add an
+external monitor as well:
+
 Create a free HTTP(S) monitor on [UptimeRobot](https://uptimerobot.com) or
 [Better Stack](https://betterstack.com/uptime) for
 `https://<domain>/api/health/ready`, every 5 minutes, alerting on any non-200

@@ -1,0 +1,37 @@
+name: uptime
+
+# Every 15 minutes: is the live site ready? Opens one issue per incident (and
+# fails that run, so GitHub emails you), closes it on recovery. Logic and
+# thresholds: deploy/uptime_check.sh.
+#
+# GitHub runs scheduled workflows only from the default branch, often a few
+# minutes late, and pauses them after 60 days without repository activity.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy/uptime_check.sh
+          sparse-checkout-cone-mode: false
+      - name: Check /api/health/ready and the TLS certificate
+        env:
+          DOMAIN: ${{ vars.ARTHA_DOMAIN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash deploy/uptime_check.sh
