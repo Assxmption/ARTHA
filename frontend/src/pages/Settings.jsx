@@ -400,6 +400,8 @@ function BrokerSection({ session }) {
   };
 
   const connected = status?.connected;
+  // Visitors never see the operator's broker account: they get their own.
+  if (status?.personal) return <PersonalKiteSection session={session} />;
   return (
     <Section id="broker" title="Broker connection" icon={Link2}
       description="Zerodha Kite Connect powers live quotes, minute bars, market depth, the option chain and India VIX.">
@@ -440,6 +442,151 @@ function BrokerSection({ session }) {
         <div className="w-full"><Notice notice={notice} /></div>
         <p className="w-full font-mono text-[10px] text-outline">
           Read-only: ARTHA has no order endpoints and never places trades. Kite's approval screen lists order permissions because they are part of its standard scope.
+        </p>
+      </div>
+    </Section>
+  );
+}
+
+// ── Your own Kite account (visitors) ───────────────────────────────────────────
+// Live data on this site comes only from your own Zerodha account, through your
+// own Kite Connect app. The site owner's account is never used for you.
+
+function PersonalKiteSection({ session }) {
+  const [me, setMe] = useState(null);
+  const [draft, setDraft] = useState({ api_key: '', api_secret: '' });
+  const [busy, setBusy] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const authHeaders = useMemo(
+    () => (session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+    [session?.access_token],
+  );
+
+  const load = useCallback(async () => {
+    try {
+      const r = await apiFetch('/api/kite/me', { cache: 'no-store', headers: authHeaders });
+      setMe(r.ok ? await r.json() : { error: r.status === 401 ? 'Sign in to connect your own Kite account.' : `HTTP ${r.status}` });
+    } catch (e) {
+      setMe({ error: e.message });
+    }
+  }, [authHeaders]);
+
+  useEffect(() => {
+    load();
+    const onFocus = () => load();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [load]);
+
+  const call = async (what, path, init, okText) => {
+    setBusy(what);
+    setNotice(null);
+    try {
+      const r = await apiFetch(path, { ...init, headers: { ...authHeaders, ...(init?.headers || {}) } });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body?.detail || `HTTP ${r.status}`);
+      if (okText) setNotice({ ok: true, text: okText });
+      return body;
+    } catch (e) {
+      setNotice({ ok: false, text: e.message });
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async () => {
+    const ok = await call('save', '/api/kite/me/credentials', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: draft.api_key.trim(), api_secret: draft.api_secret.trim() }),
+    }, 'Saved. Now connect to log in to your Zerodha account.');
+    if (ok) { setDraft({ api_key: '', api_secret: '' }); load(); }
+  };
+
+  const connect = async () => {
+    const body = await call('connect', '/api/kite/me/login-url', { method: 'POST' });
+    if (!body) return;
+    let u;
+    try { u = new URL(body.login_url); } catch { u = null; }
+    if (!u || u.protocol !== 'https:' || !/(^|\.)zerodha\.com$/.test(u.hostname)) {
+      setNotice({ ok: false, text: 'Unexpected login URL from server' });
+      return;
+    }
+    window.open(u.toString(), '_blank', 'noopener,noreferrer');
+    setNotice({ ok: true, text: 'Kite login opened in a new tab. Approve it there, then come back — this page re-checks automatically.' });
+  };
+
+  const forget = async () => {
+    if (!window.confirm('Remove your Kite app from ARTHA? Your session is revoked at Kite and your key and secret are deleted here. You will see delayed prices again.')) return;
+    if (await call('forget', '/api/kite/me', { method: 'DELETE' }, 'Removed. You are back on delayed prices.')) load();
+  };
+
+  const copy = async (text) => {
+    try { await navigator.clipboard.writeText(text); setNotice({ ok: true, text: 'Redirect URL copied.' }); } catch { /* ignore */ }
+  };
+
+  const inputCls = 'bg-surface border border-outline-variant px-3 py-1.5 text-xs font-mono text-on-surface w-full max-w-sm focus:outline-none focus:border-primary';
+  return (
+    <Section id="broker" title="Your Kite account" icon={Link2}
+      description="Optional. Connect your own Zerodha Kite Connect app for live quotes, minute bars and option chains. Without it you see delayed prices.">
+      <Row label="Status">
+        {!me ? <span className="font-mono text-xs text-outline">Checking…</span>
+          : me.error ? <span className="font-mono text-[11px] text-outline">{me.error}</span>
+          : me.available === false ? <Pill warn>Not available here</Pill>
+          : me.connected ? <Pill ok>Connected · live</Pill>
+          : me.configured ? <Pill warn>App saved · not logged in</Pill>
+          : <Pill warn>Delayed prices</Pill>}
+        <button onClick={load} className="text-outline hover:text-primary" aria-label="Re-check Kite status"><RefreshCw size={12} /></button>
+      </Row>
+      {me?.available === false && (
+        <Row label="Why"><span className="font-mono text-[11px] text-on-surface-variant">Personal Kite connections work on the hosted site.</span></Row>
+      )}
+      {me?.connected && (
+        <Row label="Kite user" hint="Kite tokens expire daily at 06:00 IST; reconnect each trading day.">
+          <span className="font-mono text-xs text-on-surface">{me.kite_user_id} <span className="text-outline">· since {fmtDate(me.session_created_at)}</span></span>
+        </Row>
+      )}
+      {me && me.available !== false && !me.error && (
+        <>
+          <Row label="1 · Create your app" hint="On developers.kite.trade (a Zerodha developer subscription).">
+            <a href="https://developers.kite.trade" target="_blank" rel="noopener noreferrer"
+              className="font-mono text-[11px] text-primary underline inline-flex items-center gap-1">
+              <ExternalLink size={11} /> developers.kite.trade
+            </a>
+          </Row>
+          <Row label="2 · Redirect URL" hint="Paste this as your app's redirect URL.">
+            <span className="flex items-center gap-2">
+              <code className="font-mono text-[11px] text-on-surface-variant break-all">{me.redirect_url}</code>
+              <Button onClick={() => copy(me.redirect_url)}>Copy</Button>
+            </span>
+          </Row>
+          {me.configured ? (
+            <Row label="3 · Your app"><span className="flex items-center gap-2 font-mono text-xs text-on-surface-variant"><Pill ok>Saved</Pill>API key {me.api_key_hint}</span></Row>
+          ) : (
+            <>
+              <Row label="3 · API key" htmlFor="kite-key">
+                <input id="kite-key" type="text" autoComplete="off" spellCheck={false} value={draft.api_key}
+                  onChange={(e) => setDraft((d) => ({ ...d, api_key: e.target.value }))} placeholder="Your Kite Connect API key" className={inputCls} />
+              </Row>
+              <Row label="API secret" htmlFor="kite-secret" hint="Stored encrypted on this server; used only to log you in.">
+                <input id="kite-secret" type="password" autoComplete="off" spellCheck={false} value={draft.api_secret}
+                  onChange={(e) => setDraft((d) => ({ ...d, api_secret: e.target.value }))} placeholder="Your Kite Connect API secret" className={inputCls} />
+              </Row>
+            </>
+          )}
+        </>
+      )}
+      <div className="px-4 md:px-5 py-3.5 flex flex-wrap items-center gap-2">
+        {me && me.available !== false && !me.error && !me.configured && (
+          <Button tone="primary" onClick={save} disabled={busy === 'save' || !draft.api_key.trim() || !draft.api_secret.trim()}><Check size={11} /> Save app</Button>
+        )}
+        {me?.configured && (
+          <Button tone="primary" onClick={connect} disabled={busy === 'connect'}><ExternalLink size={11} /> {me.connected ? 'Reconnect' : 'Log in to Kite'}</Button>
+        )}
+        {me?.configured && <Button tone="danger" onClick={forget} disabled={busy === 'forget'}><Trash2 size={11} /> Remove</Button>}
+        <div className="w-full"><Notice notice={notice} /></div>
+        <p className="w-full font-mono text-[10px] text-outline">
+          Your data comes only from your own account and is shown only to you. Read-only: ARTHA has no order endpoints and never places trades.
         </p>
       </div>
     </Section>

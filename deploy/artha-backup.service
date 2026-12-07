@@ -1,0 +1,28 @@
+[Unit]
+Description=ARTHA encrypted Postgres backup to Azure Blob
+Documentation=https://github.com/Assxmption/ARTHA/blob/main/deploy/restore_drill.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/artha-backup
+# Failures: non-zero exit; `systemctl status artha-backup`, `journalctl -u artha-backup`.
+SyslogIdentifier=artha-backup
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=300M
+Environment=HOME=/var/backups/artha
+
+# Hardening: read-only system, writes only to the local backup directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/artha
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true

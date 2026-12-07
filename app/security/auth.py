@@ -151,6 +151,38 @@ def is_admin(user: Dict[str, Any]) -> bool:
     return bool((email and email in _csv_env("ADMIN_EMAILS")) or (sub and sub in _csv_env("ADMIN_USER_IDS")))
 
 
+def caller_is_operator(authorization: Optional[str]) -> bool:
+    """Is this request from the operator? Used to gate Kite market data, which
+    its licence forbids showing to the public at large. Mirrors ``optional_user``
+    followed by ``is_admin``: locally (auth not required, not production) the
+    development identity counts as the operator, exactly as for admin routes."""
+    token = None
+    if authorization and authorization[:7].lower() == "bearer ":
+        token = authorization[7:].strip() or None
+    if not auth_required() and not auth_configured():
+        return is_admin(dict(_DEV_USER))
+    if token:
+        try:
+            return is_admin(verify_token(token))
+        except HTTPException:
+            return False
+    return is_admin(dict(_DEV_USER)) if not auth_required() else False
+
+
+def resolve_kite_caller(authorization: Optional[str]) -> tuple[str, Optional[str]]:
+    """("operator" | "user" | "public", user id) for per-request Kite data access."""
+    if caller_is_operator(authorization):
+        return "operator", None
+    if authorization and authorization[:7].lower() == "bearer " and auth_configured():
+        try:
+            claims = verify_token(authorization[7:].strip())
+            if claims.get("sub"):
+                return "user", str(claims["sub"])
+        except HTTPException:
+            pass
+    return "public", None
+
+
 def require_user(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
     if is_dev_identity(user) and (auth_required() or is_production()):
         raise HTTPException(401, "Sign in to use this feature.", headers={"WWW-Authenticate": "Bearer"})
@@ -172,4 +204,16 @@ def check_production_config() -> list[str]:
         problems.append("AUTH_REQUIRED must be 'true' in production")
     if not auth_configured():
         problems.append("SUPABASE_URL (for JWKS) or SUPABASE_JWT_SECRET must be set in production")
+    if not _csv_env("ALLOWED_ORIGINS"):
+        problems.append("ALLOWED_ORIGINS must list the site's origin(s) in production")
+    if not (_csv_env("ADMIN_EMAILS") or _csv_env("ADMIN_USER_IDS")):
+        problems.append("ADMIN_EMAILS or ADMIN_USER_IDS must name the operator in production")
+    from app import db
+
+    if not db.is_postgres_configured():
+        problems.append("DATABASE_URL must be a Postgres URL in production (SQLite is for local runs)")
+    if os.getenv("TRUSTED_PROXY_HOPS", "").strip() == "":
+        problems.append("TRUSTED_PROXY_HOPS must be set in production (1 behind Caddy)")
+    if os.getenv("KITE_API_KEY") and not os.getenv("KITE_SESSION_KEY"):
+        problems.append("KITE_SESSION_KEY must be set when Kite is configured (the token is stored encrypted)")
     return problems

@@ -11,8 +11,14 @@ from app.quant import paper_book as pb
 from app.quant import paper_report as pr
 from tests.test_paper_book import OPEN_DAY, _engine
 
+import pytest as _pytest
 
-def test_archive_and_restart(tmp_path):
+pytestmark = _pytest.mark.usefixtures("ledger_backend")
+
+
+def test_archive_and_restart(tmp_path, ledger_backend):
+    if ledger_backend != "sqlite":
+        _pytest.skip("SQLite file archive; see test_archive_and_restart_postgres")
     eng, clock, feed = _engine(tmp_path)
     eng.run_cycle()
     before = pr.build_report(eng.ledger, now=OPEN_DAY)
@@ -65,3 +71,31 @@ def test_restate_endpoint_requires_operator_and_confirm(tmp_path, monkeypatch):
     c = TestClient(app)
     assert c.post("/api/paper/restate", json={"reason": "x" * 30}).status_code == 400   # confirm missing
     assert c.post("/api/paper/restate", json={"reason": "short", "confirm": True}).status_code == 422
+
+
+def test_archive_and_restart_postgres(tmp_path, ledger_backend):
+    """Postgres: the epoch is copied into archive_* tables, and the manifest hash
+    is over a canonical CSV export that is written next to it."""
+    if ledger_backend != "postgres":
+        _pytest.skip("Postgres archive")
+    eng, clock, feed = _engine(tmp_path)
+    eng.run_cycle()
+    before = pr.build_report(eng.ledger, now=OPEN_DAY)
+    n_orders = before["combined"]["orders_count"]
+    assert n_orders > 0
+    later = OPEN_DAY + timedelta(hours=6)
+    man = eng.ledger.archive_and_restart("Stale-signal bug fixed; books restated for a clean epoch.", later,
+                                         archive_dir=tmp_path / "archive", capital=1e7)
+    arch = tmp_path / "archive"
+    export = next(arch.glob("ledger_epoch1_*.csv"))
+    assert man["archive_kind"] == "canonical_csv"
+    assert man["sha256"] == hashlib.sha256(export.read_bytes()).hexdigest()
+    assert eng.ledger.archive_manifests()[0]["sha256"] == man["sha256"]
+    led = eng.ledger
+    assert led._one("SELECT count(*) FROM archive_orders WHERE epoch = 1")[0] == n_orders
+    v = next(b for b in before["books"] if b["book"] == "validated")
+    assert man["books"]["validated"]["total_pnl"] == v["total_pnl"]
+    after = pr.build_report(led, now=later)
+    assert after["epoch"]["epoch"] == 2 and after["combined"]["orders_count"] == 0
+    assert all(b["nav"] == 1e7 for b in after["books"])
+    assert after["events"][-1]["kind"] == "restatement"

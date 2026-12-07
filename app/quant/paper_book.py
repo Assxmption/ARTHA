@@ -188,7 +188,12 @@ def replay(orders: Iterable[dict]) -> tuple[dict[str, PositionState], float, flo
     return open_positions, cash_flow, realized_total, cost_total
 
 
-# ── Ledger (SQLite) ───────────────────────────────────────────────────────────
+# ── Ledger (SQLite locally, Postgres in production) ───────────────────────────
+#
+# One set of SQL statements serves both backends: upserts use ON CONFLICT and
+# inserts use RETURNING (SQLite >= 3.35), and "?" placeholders are rewritten to
+# "%s" for Postgres. Timestamps stay ISO-8601 TEXT and prices DOUBLE PRECISION
+# on both, so values round-trip byte-for-byte and the migration copies verbatim.
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
@@ -277,46 +282,151 @@ CREATE TABLE IF NOT EXISTS targets (
 );
 """
 
+# Per-epoch tables and their canonical sort keys (for the archive export).
+_EPOCH_TABLES = {"books": "book", "orders": "id", "nav": "book, ts", "runs": "id", "targets": "book, symbol"}
 
-def _rows(cur: sqlite3.Cursor) -> list[dict]:
+
+def _rows(cur) -> list[dict]:
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+def _book_lock_key(book: str) -> int:
+    """Stable signed 64-bit advisory-lock key for one paper book."""
+    import hashlib
+
+    return int.from_bytes(hashlib.sha256(f"artha.paper.book.{book}".encode()).digest()[:8], "big", signed=True)
+
+
+def _git_commit() -> Optional[str]:
+    commit = os.getenv("GIT_COMMIT", "").strip()       # set at image build (no git in the image)
+    if commit:
+        return commit
+    try:
+        import subprocess
+
+        return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
+                              timeout=5).stdout.strip() or None
+    except Exception:
+        return None
+
+
 class PaperLedger:
-    def __init__(self, path: Path = LEDGER_PATH):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
+    """The paper-trading record. ``path`` → SQLite file; ``db_url`` (or a Postgres
+    ``DATABASE_URL`` when no path is given) → Postgres via the shared pool."""
+
+    def __init__(self, path: Optional[Path] = None, db_url: Optional[str] = None):
+        from app import db
+
+        url = db.normalize_url(db_url) if db_url else (None if path is not None else db.database_url())
         self._lock = threading.RLock()
+        self._local = threading.local()
+        if url:
+            self.backend = "postgres"
+            self.path = None
+            self._pool = db.get_pool(url)
+            self._conn = None
+        else:
+            self.backend = "sqlite"
+            self._pool = None
+            self.path = Path(path if path is not None else LEDGER_PATH)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(_SCHEMA)
+
+    # ── connection plumbing ──────────────────────────────────────────────────
+    def _sql(self, sql: str) -> str:
+        return sql.replace("?", "%s") if self.backend == "postgres" else sql
+
+    class _Tx:
+        def __init__(self, ledger: "PaperLedger"):
+            self.ledger = ledger
+
+        def __enter__(self):
+            led = self.ledger
+            depth = getattr(led._local, "depth", 0)
+            if depth:                       # nested: reuse the open transaction
+                led._local.depth = depth + 1
+                return led._local.conn
+            led._lock.acquire()
+            try:
+                conn = led._pool.getconn() if led.backend == "postgres" else led._conn
+            except BaseException:
+                led._lock.release()
+                raise
+            led._local.conn, led._local.depth = conn, 1
+            return conn
+
+        def __exit__(self, exc_type, exc, tb):
+            led = self.ledger
+            led._local.depth -= 1
+            if led._local.depth:
+                return False
+            conn = led._local.conn
+            led._local.conn = None
+            try:
+                if led.backend == "postgres":
+                    from app.db import _is_connection_error
+
+                    broken = exc is not None and (_is_connection_error(exc) or conn.closed != 0)
+                    try:
+                        if exc is None:
+                            conn.commit()
+                        elif not broken:
+                            conn.rollback()
+                    finally:
+                        led._pool.putconn(conn, broken=broken)
+                else:
+                    conn.commit() if exc is None else conn.rollback()
+            finally:
+                led._lock.release()
+            return False
+
+    def _tx(self) -> "PaperLedger._Tx":
+        """A transaction; nested calls in the same thread share it."""
+        return PaperLedger._Tx(self)
+
+    def _exec(self, sql: str, params: tuple = ()):
+        with self._tx() as conn:
+            cur = conn.cursor()
+            cur.execute(self._sql(sql), params)
+            return cur
+
+    def _all(self, sql: str, params: tuple = ()) -> list[dict]:
+        with self._tx() as conn:
+            cur = conn.cursor()
+            cur.execute(self._sql(sql), params)
+            return _rows(cur)
+
+    def _one(self, sql: str, params: tuple = ()):
+        with self._tx() as conn:
+            cur = conn.cursor()
+            cur.execute(self._sql(sql), params)
+            return cur.fetchone()
 
     # books
     def ensure_book(self, book: str, capital: float, now: datetime) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO books (book, initial_capital, created_at) VALUES (?, ?, ?)",
-                (book, capital, now.isoformat()),
-            )
+        self._exec(
+            "INSERT INTO books (book, initial_capital, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (book) DO NOTHING",
+            (book, capital, now.isoformat()),
+        )
 
     def books(self) -> dict[str, dict]:
-        with self._lock:
-            return {r["book"]: r for r in _rows(self._conn.execute("SELECT * FROM books"))}
+        return {r["book"]: r for r in self._all("SELECT * FROM books")}
 
     # orders
     def orders(self, book: Optional[str] = None) -> list[dict]:
-        with self._lock:
-            if book:
-                cur = self._conn.execute("SELECT * FROM orders WHERE book = ? ORDER BY id", (book,))
-            else:
-                cur = self._conn.execute("SELECT * FROM orders ORDER BY id")
-            return _rows(cur)
+        if book:
+            return self._all("SELECT * FROM orders WHERE book = ? ORDER BY id", (book,))
+        return self._all("SELECT * FROM orders ORDER BY id")
 
     def state(self, book: str) -> tuple[dict[str, PositionState], float, float, float]:
         """(open positions, cash, realized P&L, cost paid) for a book."""
-        capital = self.books().get(book, {}).get("initial_capital", 0.0)
-        positions, flow, realized, cost = replay(self.orders(book))
+        with self._tx():
+            capital = self.books().get(book, {}).get("initial_capital", 0.0)
+            positions, flow, realized, cost = replay(self.orders(book))
         return positions, capital + flow, realized, cost
 
     def record_order(
@@ -328,7 +438,11 @@ class PaperLedger:
             raise ValueError(f"invalid order {side} {quantity} {symbol} @ {ref_price}")
         mult = 1 + cost_bps / 10_000 if side == "BUY" else 1 - cost_bps / 10_000
         fill = round(ref_price * mult, 4)
-        with self._lock, self._conn:
+        with self._tx():
+            if self.backend == "postgres":
+                # Serialise per book across processes: the position is replayed
+                # from the order log, so two writers must never interleave.
+                self._exec("SELECT pg_advisory_xact_lock(?)", (_book_lock_key(book),))
             positions, _, _, _ = self.state(book)
             before = positions.get(symbol, PositionState(symbol))
             signed = quantity if side == "BUY" else -quantity
@@ -341,31 +455,30 @@ class PaperLedger:
                 signal_ref=signal_ref, signal_as_of=signal_as_of, price_source=price_source,
                 price_observed_at=price_observed_at.isoformat(), run_id=run_id,
             )
-            cur = self._conn.execute(
-                f"INSERT INTO orders ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+            got = self._one(
+                f"INSERT INTO orders ({', '.join(row)}) VALUES ({', '.join('?' * len(row))}) RETURNING id",
                 tuple(row.values()),
             )
-            row["id"] = cur.lastrowid
+            row["id"] = int(got[0])
         return row
 
     # marks
     def upsert_marks(self, marks: Iterable[Mark]) -> None:
-        with self._lock, self._conn:
+        with self._tx():
             for m in marks:
-                self._conn.execute(
+                self._exec(
                     "INSERT INTO marks (symbol, price, observed_at, source) VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(symbol) DO UPDATE SET price = excluded.price, "
+                    "ON CONFLICT (symbol) DO UPDATE SET price = excluded.price, "
                     "observed_at = excluded.observed_at, source = excluded.source "
                     "WHERE excluded.observed_at >= marks.observed_at",
                     (m.symbol, m.price, m.observed_at.isoformat(), m.source),
                 )
 
     def marks(self) -> dict[str, Mark]:
-        with self._lock:
-            return {
-                r["symbol"]: Mark(r["symbol"], r["price"], datetime.fromisoformat(r["observed_at"]), r["source"])
-                for r in _rows(self._conn.execute("SELECT * FROM marks"))
-            }
+        return {
+            r["symbol"]: Mark(r["symbol"], r["price"], datetime.fromisoformat(r["observed_at"]), r["source"])
+            for r in self._all("SELECT * FROM marks")
+        }
 
     # signal snapshots: the last *completed-close* engine output, so a
     # provisional intraday recompute never drives (or blocks) fills.
@@ -374,114 +487,131 @@ class PaperLedger:
         keep["pairs"] = dashboard.get("pairs", {})
         keep["portfolio"] = {k: dashboard.get("portfolio", {}).get(k) for k in
                              ("book_weights", "vt_scale_next_session", "current_composition", "weights")}
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO signal_snapshots VALUES (?, ?, ?, ?)",
-                (keep["as_of"], keep.get("computed_at"), now.isoformat(), json.dumps(keep, default=str)),
-            )
+        self._exec(
+            "INSERT INTO signal_snapshots (as_of, computed_at, saved_at, payload) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (as_of) DO UPDATE SET computed_at = excluded.computed_at, "
+            "saved_at = excluded.saved_at, payload = excluded.payload",
+            (keep["as_of"], keep.get("computed_at"), now.isoformat(), json.dumps(keep, default=str)),
+        )
 
     def snapshot_for(self, as_of: str) -> Optional[dict]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT payload FROM signal_snapshots WHERE as_of = ?", (as_of,)).fetchone()
+        row = self._one("SELECT payload FROM signal_snapshots WHERE as_of = ?", (as_of,))
         return json.loads(row[0]) if row else None
 
     def latest_snapshot(self) -> Optional[dict]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT payload FROM signal_snapshots ORDER BY as_of DESC LIMIT 1").fetchone()
+        row = self._one("SELECT payload FROM signal_snapshots ORDER BY as_of DESC LIMIT 1")
         return json.loads(row[0]) if row else None
 
     # targets (the signal view behind each order; kept for the report)
     def replace_targets(self, book: str, targets: dict[str, Target], now: datetime) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM targets WHERE book = ?", (book,))
+        with self._tx():
+            self._exec("DELETE FROM targets WHERE book = ?", (book,))
             for t in targets.values():
-                self._conn.execute(
-                    "INSERT INTO targets VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                self._exec(
+                    "INSERT INTO targets (book, symbol, weight, reason, signal_ref, signal_as_of, facts, "
+                    "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (book, t.symbol, t.weight, t.reason, t.signal_ref, t.signal_as_of,
                      json.dumps(t.facts, default=str), now.isoformat()),
                 )
 
     def targets(self, book: str) -> dict[str, dict]:
-        with self._lock:
-            rows = _rows(self._conn.execute("SELECT * FROM targets WHERE book = ?", (book,)))
+        rows = self._all("SELECT * FROM targets WHERE book = ?", (book,))
         for r in rows:
             r["facts"] = json.loads(r["facts"])
         return {r["symbol"]: r for r in rows}
 
     # nav + runs
     def record_nav(self, book: str, now: datetime, **values: float) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO nav (book, ts, session_date, cash, long_value, short_value, nav, "
-                "realized_pnl, unrealized_pnl) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (book, now.isoformat(), now.date().isoformat(), values["cash"], values["long_value"],
-                 values["short_value"], values["nav"], values["realized_pnl"], values["unrealized_pnl"]),
-            )
+        self._exec(
+            "INSERT INTO nav (book, ts, session_date, cash, long_value, short_value, nav, realized_pnl, "
+            "unrealized_pnl) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (book, ts) DO UPDATE SET session_date = excluded.session_date, cash = excluded.cash, "
+            "long_value = excluded.long_value, short_value = excluded.short_value, nav = excluded.nav, "
+            "realized_pnl = excluded.realized_pnl, unrealized_pnl = excluded.unrealized_pnl",
+            (book, now.isoformat(), now.date().isoformat(), values["cash"], values["long_value"],
+             values["short_value"], values["nav"], values["realized_pnl"], values["unrealized_pnl"]),
+        )
 
     def nav_history(self, book: str, daily: bool = True) -> list[dict]:
         """NAV snapshots; with ``daily`` only the last snapshot of each session date."""
-        with self._lock:
-            if daily:
-                cur = self._conn.execute(
-                    "SELECT n.* FROM nav n JOIN (SELECT session_date, MAX(ts) ts FROM nav WHERE book = ? "
-                    "GROUP BY session_date) d ON n.ts = d.ts WHERE n.book = ? ORDER BY n.ts", (book, book),
-                )
-            else:
-                cur = self._conn.execute("SELECT * FROM nav WHERE book = ? ORDER BY ts", (book,))
-            return _rows(cur)
+        if daily:
+            return self._all(
+                "SELECT n.* FROM nav n JOIN (SELECT session_date, MAX(ts) AS ts FROM nav WHERE book = ? "
+                "GROUP BY session_date) d ON n.ts = d.ts WHERE n.book = ? ORDER BY n.ts", (book, book),
+            )
+        return self._all("SELECT * FROM nav WHERE book = ? ORDER BY ts", (book,))
 
     def start_run(self, now: datetime, session_open: bool, traded: bool, signal_as_of: Optional[str]) -> int:
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "INSERT INTO runs (started_at, session_open, traded, signal_as_of) VALUES (?, ?, ?, ?)",
-                (now.isoformat(), int(session_open), int(traded), signal_as_of),
-            )
-            return int(cur.lastrowid)
+        row = self._one(
+            "INSERT INTO runs (started_at, session_open, traded, signal_as_of) VALUES (?, ?, ?, ?) RETURNING id",
+            (now.isoformat(), int(session_open), int(traded), signal_as_of),
+        )
+        return int(row[0])
 
     def finish_run(self, run_id: int, now: datetime, n_orders: int, note: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE runs SET finished_at = ?, n_orders = ?, note = ? WHERE id = ?",
-                (now.isoformat(), n_orders, note, run_id),
-            )
+        self._exec(
+            "UPDATE runs SET finished_at = ?, n_orders = ?, note = ? WHERE id = ?",
+            (now.isoformat(), n_orders, note, run_id),
+        )
 
     def runs(self, limit: int = 50) -> list[dict]:
-        with self._lock:
-            return _rows(self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)))
+        return self._all("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
 
     # epochs and restatements --------------------------------------------------
     def epoch(self) -> dict:
-        with self._lock:
-            meta = {r["key"]: r["value"] for r in _rows(self._conn.execute("SELECT * FROM meta"))}
+        meta = {r["key"]: r["value"] for r in self._all("SELECT * FROM meta")}
         return {"epoch": int(meta.get("epoch", 1)), "started_at": meta.get("epoch_started_at"),
                 "restatement_ref": meta.get("restatement_ref")}
 
     def events(self) -> list[dict]:
-        with self._lock:
-            return _rows(self._conn.execute("SELECT * FROM events ORDER BY id"))
+        return self._all("SELECT * FROM events ORDER BY id")
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self._exec("INSERT INTO meta (key, value) VALUES (?, ?) "
+                   "ON CONFLICT (key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def archive_manifests(self) -> list[dict]:
+        """Manifests of archived epochs held in the database (Postgres backend)."""
+        if self.backend != "postgres":
+            return []
+        return [json.loads(r["manifest"]) for r in self._all("SELECT manifest FROM epoch_manifests ORDER BY epoch")]
+
+    def _canonical_export(self) -> tuple[str, dict[str, int]]:
+        """The current epoch's rows as deterministic CSV text, plus row counts."""
+        import csv
+        import io
+
+        buf = io.StringIO()
+        counts = {}
+        w = csv.writer(buf, lineterminator="\n")
+        for table, key in _EPOCH_TABLES.items():
+            rows = self._all(f"SELECT * FROM {table} ORDER BY {key}")
+            counts[table] = len(rows)
+            buf.write(f"# table {table}\n")
+            if rows:
+                cols = list(rows[0])
+                w.writerow(cols)
+                for r in rows:
+                    w.writerow([repr(r[c]) if isinstance(r[c], float) else r[c] for c in cols])
+        return buf.getvalue(), counts
 
     def archive_and_restart(self, reason: str, now: datetime, archive_dir: Path = Path("data_cache/paper/archive"),
                             capital: float = INITIAL_CAPITAL) -> dict:
         """
-        Close the current epoch: copy the whole ledger to ``archive_dir`` (never
-        deleted), write a manifest computed from the ledger itself, then start a
-        new epoch with every book back at ``capital``.  The restatement is
-        recorded in ``events`` and shown in every report and export.
+        Close the current epoch, keep it unchanged, and restart every book at
+        ``capital``. SQLite: the whole ledger file is copied to ``archive_dir``.
+        Postgres: the epoch's rows are copied into ``archive_*`` tables tagged
+        with the epoch, and a canonical CSV export is written next to the
+        manifest. Either way the manifest (computed from the ledger itself)
+        carries a sha256 of the archive, and the restatement is recorded in
+        ``events`` and shown in every report and export.
         """
         import hashlib
-        import subprocess
 
-        with self._lock:
+        with self._tx():
             ep = self.epoch()["epoch"]
             archive_dir.mkdir(parents=True, exist_ok=True)
-            dest_path = archive_dir / f"ledger_epoch{ep}_{now.astimezone(IST):%Y%m%d_%H%M}.db"
-            dest = sqlite3.connect(str(dest_path))
-            try:
-                self._conn.backup(dest)
-            finally:
-                dest.close()
+            stem = f"ledger_epoch{ep}_{now.astimezone(IST):%Y%m%d_%H%M}"
             books = {}
             marks = self.marks()
             for book, meta in self.books().items():
@@ -494,33 +624,45 @@ class PaperLedger:
                     "realized_pnl": round(realized, 2), "unrealized_pnl": round(val["unrealized_pnl"], 2),
                     "costs_paid": round(cost, 2), "open_positions": len(positions),
                 }
-            try:
-                commit = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
-                                        timeout=5).stdout.strip() or None
-            except Exception:
-                commit = None
+            if self.backend == "sqlite":
+                dest_path = archive_dir / f"{stem}.db"
+                dest = sqlite3.connect(str(dest_path))
+                try:
+                    self._conn.backup(dest)
+                finally:
+                    dest.close()
+                digest = hashlib.sha256(dest_path.read_bytes()).hexdigest()
+                archive_kind = "sqlite_file"
+            else:
+                text, counts = self._canonical_export()
+                dest_path = archive_dir / f"{stem}.csv"
+                dest_path.write_text(text)
+                digest = hashlib.sha256(text.encode()).hexdigest()
+                archive_kind = "canonical_csv"
+                for table in _EPOCH_TABLES:
+                    self._exec(f"INSERT INTO archive_{table} SELECT ?, t.* FROM {table} t", (ep,))
             manifest = {
                 "epoch": ep, "archived_at": now.isoformat(), "reason": reason,
-                "archive_file": str(dest_path),
-                "sha256": hashlib.sha256(dest_path.read_bytes()).hexdigest(),
-                "git_commit": commit, "books": books,
+                "archive_file": str(dest_path), "archive_kind": archive_kind,
+                "sha256": digest, "git_commit": _git_commit(), "books": books,
             }
             manifest_path = dest_path.with_suffix(".manifest.json")
             manifest_path.write_text(json.dumps(manifest, indent=1))
-            with self._conn:
-                for table in ("orders", "nav", "runs", "targets", "books"):
-                    self._conn.execute(f"DELETE FROM {table}")
-                self._conn.execute(
-                    "INSERT INTO events (at, kind, epoch, message, ref) VALUES (?, 'restatement', ?, ?, ?)",
-                    (now.isoformat(), ep + 1, reason, str(manifest_path)))
-                for k, v in (("epoch", str(ep + 1)), ("epoch_started_at", now.isoformat()),
-                             ("restatement_ref", str(manifest_path))):
-                    self._conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (k, v))
+            if self.backend == "postgres":
+                self._exec("INSERT INTO epoch_manifests (epoch, manifest) VALUES (?, ?)",
+                           (ep, json.dumps(manifest)))
+            for table in ("orders", "nav", "runs", "targets", "books"):
+                self._exec(f"DELETE FROM {table}")
+            self._exec("INSERT INTO events (at, kind, epoch, message, ref) VALUES (?, 'restatement', ?, ?, ?)",
+                       (now.isoformat(), ep + 1, reason, str(manifest_path)))
+            for k, v in (("epoch", str(ep + 1)), ("epoch_started_at", now.isoformat()),
+                         ("restatement_ref", str(manifest_path))):
+                self._set_meta(k, v)
             for book in BOOKS:
                 self.ensure_book(book, capital, now)
-            manifest["new_epoch"] = ep + 1
-            manifest["manifest_file"] = str(manifest_path)
-            return manifest
+        manifest["new_epoch"] = ep + 1
+        manifest["manifest_file"] = str(manifest_path)
+        return manifest
 
 
 # ── Signals → targets ─────────────────────────────────────────────────────────
@@ -917,12 +1059,16 @@ class PaperScheduler:
     uvicorn workers, or a reload overlapping the old process).
     """
 
+    STANDBY_RETRY_S = 60
+
     def __init__(self, engine_factory: Callable[[], PaperEngine], interval_open: int = 300,
                  interval_closed: int = 1800, lock_path: Path = LOCK_PATH):
+        from app.quant.leader import LeaderLock
+
         self._factory = engine_factory
         self.interval_open, self.interval_closed = interval_open, interval_closed
         self.lock_path = Path(lock_path)
-        self._lock_fh = None
+        self._leader = LeaderLock("paper-daily", self.lock_path)
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -933,32 +1079,13 @@ class PaperScheduler:
         self.next_run_at: Optional[str] = None
         self._engine: Optional[PaperEngine] = None
 
-    def _acquire(self) -> bool:
-        import fcntl
-
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.lock_path, "a+")
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            return False
-        fh.seek(0)
-        fh.truncate()
-        fh.write(str(os.getpid()))
-        fh.flush()
-        self._lock_fh = fh
-        return True
-
     def start(self) -> None:
+        """Start the loop. If another process owns the ledger, wait on standby and
+        keep retrying (it takes over when the owner stops or its connection drops)."""
         if self._thread and self._thread.is_alive():
             return
-        if not self._acquire():
-            self.state = "standby"   # another process owns the ledger
-            logger.info("Paper scheduler on standby: another process holds %s", self.lock_path)
-            return
         self._stop.clear()
-        self.state = "running"
+        self.state = "starting"
         self._thread = threading.Thread(target=self._loop, daemon=True, name="paper-scheduler")
         self._thread.start()
         logger.info("Paper scheduler started (open every %ss, closed every %ss)",
@@ -969,9 +1096,7 @@ class PaperScheduler:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=10)
-        if self._lock_fh:
-            self._lock_fh.close()
-            self._lock_fh = None
+        self._leader.release()
         self.state = "stopped"
 
     def engine(self) -> PaperEngine:
@@ -980,7 +1105,11 @@ class PaperScheduler:
         return self._engine
 
     def run_now(self) -> dict:
-        with self._run_lock:
+        """One cycle. Raises ``NotLeader`` if another process owns the ledger."""
+        from app.data import kite as _kite
+
+        # The operator's own engines: simulated fills for the operator's books.
+        with self._run_lock, self._leader.ownership(), _kite.operator_scope():
             try:
                 self.last_result = self.engine().run_cycle()
                 self.last_error = None
@@ -992,6 +1121,15 @@ class PaperScheduler:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            if not self._leader.acquire():
+                if self.state != "standby":
+                    logger.info("Paper scheduler on standby: another process owns the ledger")
+                self.state = "standby"
+                self.next_run_at = (datetime.now(IST) + timedelta(seconds=self.STANDBY_RETRY_S)).isoformat()
+                self._wake.wait(timeout=self.STANDBY_RETRY_S)
+                self._wake.clear()
+                continue
+            self.state = "running"
             try:
                 self.run_now()
             except Exception:
@@ -1003,6 +1141,7 @@ class PaperScheduler:
 
     def status(self) -> dict:
         return {"state": self.state, "last_error": self.last_error, "next_run_at": self.next_run_at,
+                "owner_lock": self._leader.describe(),
                 "interval_open_seconds": self.interval_open, "interval_closed_seconds": self.interval_closed,
                 "last_run": {k: v for k, v in (self.last_result or {}).items() if k != "orders"} or None}
 
