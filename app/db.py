@@ -101,6 +101,31 @@ def _is_connection_error(exc: BaseException) -> bool:
     return isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError))
 
 
+def _connection_class():
+    from psycopg2.extensions import connection
+
+    class ArthaConnection(connection):
+        """A psycopg2 connection that records whether ARTHA's session setup ran."""
+
+        artha_prepared = False
+
+    return ArthaConnection
+
+
+class _LazyConnectionFactory:
+    """Builds the psycopg2 subclass on first use, so importing app.db needs no psycopg2."""
+
+    _cls = None
+
+    def __call__(self, *args, **kwargs):
+        if self._cls is None:
+            type(self)._cls = _connection_class()
+        return self._cls(*args, **kwargs)
+
+
+_ArthaConnection = _LazyConnectionFactory()
+
+
 class PgPool:
     """Thread-safe pool with blocking checkout and dead-connection eviction."""
 
@@ -117,23 +142,23 @@ class PgPool:
             minconn, maxconn, dsn=url,
             connect_timeout=int(os.getenv("ARTHA_DB_CONNECT_TIMEOUT", "10")),
             keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
-            application_name="artha",
+            application_name="artha", connection_factory=_ArthaConnection,
         )
-        self._prepared: set[int] = set()
-        self._lock = threading.Lock()
 
     def _prepare(self, conn) -> None:
         # The session pooler may not forward startup ``options``; SET persists for
         # the life of a session-mode connection, so do it once per connection.
-        with self._lock:
-            if id(conn) in self._prepared:
-                return
+        # The flag lives on the connection object itself. (It used to be a set of
+        # id(conn): psycopg2's pool closes surplus connections on putconn, a new
+        # connection can reuse the freed object's id, and it then skipped this
+        # SET and queried without the schema on its search_path.)
+        if getattr(conn, "artha_prepared", False):
+            return
         with conn.cursor() as cur:
             cur.execute(f'SET search_path TO "{self.schema}", public')
             cur.execute("SET TIME ZONE 'UTC'")
         conn.commit()
-        with self._lock:
-            self._prepared.add(id(conn))
+        conn.artha_prepared = True
 
     def getconn(self):
         if not self._slots.acquire(timeout=self.checkout_timeout):
@@ -150,8 +175,6 @@ class PgPool:
             raise
 
     def _discard(self, conn) -> None:
-        with self._lock:
-            self._prepared.discard(id(conn))
         try:
             self._pool.putconn(conn, close=True)
         except Exception:  # pragma: no cover - pool already closed

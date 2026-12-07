@@ -116,6 +116,26 @@ class TestMigrationsAndPool:
     def test_ping(self, pg_schema):
         assert db.ping() == (True, None)
 
+    def test_every_checkout_has_the_schema_on_its_search_path(self, pg_schema, monkeypatch):
+        # Regression (2026-12-07, production): psycopg2's pool closes connections
+        # returned beyond minconn; new ones could reuse a freed connection's id()
+        # and skip the search_path SET, so queries failed with "relation ... does
+        # not exist". Churn connections the same way and check every checkout.
+        url, schema = pg_schema
+        monkeypatch.setenv("ARTHA_DB_POOL_MAX", "4")
+        db.close_all()
+        pool = db.get_pool()
+        for _ in range(60):
+            conns = [pool.getconn() for _ in range(4)]   # three beyond minconn=1
+            for c in conns:
+                with c.cursor() as cur:
+                    cur.execute("SELECT (current_schemas(false))[1]")
+                    assert cur.fetchone()[0] == schema
+                    cur.execute("SELECT count(*) FROM schema_migrations")  # unqualified, like the app
+                c.commit()
+            for c in conns:
+                pool.putconn(c)                           # surplus ones get closed here
+
 
 def versions_ok(versions: list[int]) -> bool:
     files = [v for v, _, _ in db._migration_files()]
