@@ -20,11 +20,16 @@ Protocol (chronological, no look-ahead):
     one-day-lagged estimate.  OOS metrics are reported as they come out —
     good or bad — and the rule-6 gate (Sharpe ≥ 1, max DD ≤ 25 %, ≥ 504 OOS
     sessions) decides the ``validated`` flag.
-  * Pairs — Engle-Granger discovery on the training window only, OOS
-    backtest of the most significant candidates, same rule-6 gate.  The
-    number of hypotheses tested is reported because a 5 % test over ~2,000
-    pairs is expected to produce ~100 false positives; only the OOS gate
-    separates signal from that noise.
+    Known faults in the feed (uncredited demergers, half-applied splits) are
+    removed first; see app/data/price_corrections.py.
+  * Pairs — Engle-Granger discovery on the training window only, among
+    symbols whose own price has a unit root, then an OOS backtest of the most
+    significant candidates.  A 5 % test over ~2,000 pairs is expected to
+    produce ~100 false positives, and the best of 20 OOS backtests can reach
+    a Sharpe above 1 by luck.  A pair is therefore ``validated`` only if it
+    clears the rule-6 gate AND its deflated Sharpe ratio, counting every pair
+    backtested in the run, exceeds MIN_DEFLATED_SHARPE.  Repeated daily
+    recomputation is a further source of selection this does not correct.
 
 Output describes historical, validated-or-not statistics.  It is not
 investment advice and makes no recommendation (rule 11).
@@ -45,14 +50,22 @@ import numpy as np
 import pandas as pd
 
 from app.data.nse import _now_ist, _session_closed, ist_today, normalize_session_dates
+from app.data.price_corrections import correct_adjusted_close
 from app.data.security_master import PointInTimeSecurityMaster
-from app.quant.backtest import MIN_OOS_TRADING_DAYS, compute_metrics
+from app.quant.backtest import (
+    MAX_OOS_DRAWDOWN,
+    MIN_DEFLATED_SHARPE,
+    MIN_OOS_SHARPE,
+    MIN_OOS_TRADING_DAYS,
+    compute_metrics,
+)
+from app.quant.deflated_sharpe import daily_sharpe, deflated_sharpe
 from app.quant.multi_strategy import vol_target_returns
 from app.quant.sleeve_validation import RankSleeveConfig, _portfolio_weights, rank_sleeve_returns
 
 logger = logging.getLogger(__name__)
 
-ENGINE_VERSION = "live-2"  # bump invalidates cached results
+ENGINE_VERSION = "live-3"  # bump invalidates cached results
 TRAIN_YEARS = 3
 OOS_SESSIONS = MIN_OOS_TRADING_DAYS
 TARGET_VOL = 0.10
@@ -100,7 +113,7 @@ def fetch_adjusted_close_panel(
     close = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
     close = close.rename(columns=lambda t: t[:-3] if t.endswith(".NS") else t)
     close.index = pd.DatetimeIndex(normalize_session_dates(pd.Series(close.index)))
-    return close.sort_index()
+    return close.sort_index().apply(lambda column: correct_adjusted_close(column.name, column))
 
 
 def _metrics_dict(returns: pd.Series) -> dict:
@@ -257,7 +270,7 @@ def compute_pairs_panel(
     train_end: pd.Timestamp,
     test_start: pd.Timestamp,
 ) -> dict:
-    from app.quant.statarb import discover_pairs, generate_pair_signals
+    from app.quant.statarb import discover_pairs, generate_pair_signals, has_unit_root
     from app.quant.statarb_backtest import backtest_pair
 
     # Discovery sees the training window only.
@@ -267,14 +280,17 @@ def compute_pairs_panel(
         if p.loc[train_start:train_end].notna().mean() > 0.98
     }
     n = len(train_prices)
+    stationary = sorted(s for s, p in train_prices.items() if not has_unit_root(p))
     candidates = discover_pairs(train_prices)
-    results = []
+    results, oos_returns = [], []
     for pair in candidates[:MAX_PAIRS_BACKTESTED]:
         a, b = prices[pair.symbol_a].dropna(), prices[pair.symbol_b].dropna()
         # Signals are causal (rolling z-score, forward Kalman filter), so the
         # full series is used for warm-up and only OOS returns are scored.
         bt = backtest_pair(a, b, pair.symbol_a, pair.symbol_b)
-        oos = _metrics_dict(bt.daily_returns.loc[test_start:])
+        returns = bt.daily_returns.loc[test_start:]
+        oos_returns.append(returns)
+        oos = _metrics_dict(returns)
         signals = generate_pair_signals(a, b, pair.symbol_a, pair.symbol_b)
         last = signals[-1] if signals else None
         pos_series = bt.positions if bt.positions is not None else pd.Series(dtype=int)
@@ -283,9 +299,18 @@ def compute_pairs_panel(
             float(bt.entry_hedge.iloc[-1])
             if position != 0 and bt.entry_hedge is not None else None
         )
+        held = pos_series.loc[test_start:]
+        legs = (
+            {"x": float(bt.leg_weights["a"].iloc[-1]), "y": float(bt.leg_weights["b"].iloc[-1])}
+            if position != 0 and bt.leg_weights is not None else None
+        )
         results.append({
             "position_after_close": position,
             "entry_hedge_ratio": hedge,
+            # Signed leg values as fractions of the pair's capital.
+            "leg_weights_after_close": legs,
+            # ``oos.num_trades`` counts sessions; this counts positions opened.
+            "oos_entries": int(((held != 0) & (held != pos_series.shift(1).reindex(held.index).fillna(0))).sum()),
             "x": pair.symbol_a,
             "y": pair.symbol_b,
             "pair": f"{pair.symbol_a}/{pair.symbol_b}",
@@ -297,12 +322,19 @@ def compute_pairs_panel(
             "signal": _SIGNAL_CODE.get(last.signal, 0) if last else 0,
             "signal_date": str(last.date.date()) if last else None,
             "oos": oos,
-            "validated": oos["validated"],
         })
+    trials = [daily_sharpe(r) for r in oos_returns]
+    for result, returns in zip(results, oos_returns):
+        dsr = deflated_sharpe(returns, trials)["dsr"]
+        # Undefined for a pair that never traded: no evidence, so no pass.
+        dsr = float(dsr) if np.isfinite(dsr) else 0.0
+        result["deflated_sharpe"] = round(dsr, 4)
+        result["validated"] = bool(result["oos"]["validated"] and dsr > MIN_DEFLATED_SHARPE)
     results.sort(key=lambda r: (not r["validated"], -r["oos"]["sharpe_ratio"]))
     return {
         "total_scanned": n * (n - 1) // 2,
         "universe_with_full_training_history": n,
+        "excluded_stationary": stationary,
         "cointegrated": len(candidates),
         "backtested": len(results),
         "validated": sum(r["validated"] for r in results),
@@ -366,7 +398,7 @@ def compute_live_dashboard(
         "as_of": str(last_session),
         "provisional": provisional,
         "compute_seconds": round(time.monotonic() - started, 1),
-        "data_source": "yfinance adjusted close (auto_adjust=True); NIFTY 50 session calendar",
+        "data_source": "yfinance adjusted close (auto_adjust=True), known faults corrected; NIFTY 50 session calendar",
         "windows": {
             "train_start": str(train_start.date()),
             "train_end": str(train_end.date()),
@@ -387,9 +419,10 @@ def compute_live_dashboard(
             ),
         },
         "gate": {
-            "min_oos_sharpe": 1.0,
-            "max_oos_drawdown": 0.25,
+            "min_oos_sharpe": MIN_OOS_SHARPE,
+            "max_oos_drawdown": MAX_OOS_DRAWDOWN,
             "min_oos_sessions": OOS_SESSIONS,
+            "min_deflated_sharpe_pairs": MIN_DEFLATED_SHARPE,
         },
         "portfolio": portfolio,
         "pairs": pairs,
@@ -440,9 +473,16 @@ class LiveDashboardCache:
     def _load(self) -> Optional[dict]:
         if self._result is None and self.path.exists():
             try:
-                self._result = json.loads(self.path.read_text())
+                stored = json.loads(self.path.read_text())
             except Exception as e:
                 logger.warning("Ignoring unreadable live dashboard cache: %s", e)
+            else:
+                # "Stale" means old prices, never old rules: a result from
+                # another engine version may call a rejected signal validated.
+                if stored.get("engine_version") == ENGINE_VERSION:
+                    self._result = stored
+                else:
+                    logger.info("Ignoring live dashboard cache from engine %s", stored.get("engine_version"))
         return self._result
 
     def _store(self, result: dict) -> None:

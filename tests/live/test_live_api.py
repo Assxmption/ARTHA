@@ -108,7 +108,7 @@ def test_dashboard_pairs_are_live_and_gate_consistent(client, fresh_live_cache, 
         assert p["signal_date"] == str(latest_session)
         assert p["validated"] is (
             p["oos"]["sharpe_ratio"] >= 1.0 and p["oos"]["max_drawdown"] <= 0.25
-            and p["oos"]["num_trading_days"] >= 504
+            and p["oos"]["num_trading_days"] >= 504 and p["deflated_sharpe"] > 0.95
         )
 
 
