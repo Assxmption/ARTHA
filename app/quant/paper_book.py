@@ -55,6 +55,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 from zoneinfo import ZoneInfo
 
+from app.quant.backtest import DEFAULT_BROKERAGE_BPS, DEFAULT_IMPACT_BPS
+from app.quant.statarb import MAX_HOLDING_DAYS, ZSCORE_EXIT, ZSCORE_STOP
+
 logger = logging.getLogger(__name__)
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -62,13 +65,10 @@ LEDGER_PATH = Path("data_cache/paper/ledger.db")
 LOCK_PATH = Path("data_cache/paper/scheduler.lock")
 
 INITIAL_CAPITAL = 5_00_00_000.0      # ₹5 crore per book
-COST_BPS = 15.0                       # = statarb_backtest (5 + 10) per leg; = sleeve cost_bps
+COST_BPS = float(DEFAULT_BROKERAGE_BPS + DEFAULT_IMPACT_BPS)   # per side, as in the backtests
 MAX_PRICE_AGE = timedelta(minutes=20)
 MIN_TRADE_FRACTION = 0.002            # ₹1 lakh on ₹5 Cr
 DRIFT_FRACTION = 0.10
-
-# Pair exit rules (statarb.generate_pair_signals / statarb_backtest.backtest_pair defaults).
-PAIR_Z_EXIT, PAIR_Z_STOP, PAIR_MAX_HOLDING_DAYS = 0.5, 4.0, 60
 
 
 @dataclass(frozen=True)
@@ -542,10 +542,9 @@ def validated_targets(dashboard: dict) -> dict[str, Target]:
     Per-symbol weights of the validated pair book.
 
     Capital is split equally across every validated pair (flat ones keep
-    their share in cash).  Within a pair the legs follow the backtest's
-    return definition ``position · (r_A − h · r_B) / (1 + |h|)``: A gets
-    ``position / (1 + |h|)`` and B gets ``−position · h / (1 + |h|)`` of the
-    pair's capital, with h the hedge ratio fixed at entry.
+    their share in cash).  Leg sizes come from the backtest itself
+    (statarb_backtest.pair_leg_weights), so the book holds the spread that
+    was validated.
     """
     pairs = [p for p in dashboard.get("pairs", {}).get("pairs", []) if p.get("validated") is True]
     out: dict[str, Target] = {}
@@ -554,12 +553,10 @@ def validated_targets(dashboard: dict) -> dict[str, Target]:
         pos = int(p.get("position_after_close") or 0)
         if pos == 0:
             continue
-        h = p.get("entry_hedge_ratio")
-        if h is None:
-            h = p.get("hedge_ratio")
-        if h is None or not (abs(h) < 1e6):
-            continue
-        denom = 1 + abs(h)
+        h, legs = p.get("entry_hedge_ratio"), p.get("leg_weights_after_close")
+        if h is None or not legs:
+            # Skipping it would read as an exit signal and close the trade.
+            raise ValueError(f"validated pair {p['pair']} is open but has no entry hedge or leg weights")
         oos = p.get("oos", {})
         direction = "long" if pos > 0 else "short"
         facts = {
@@ -567,10 +564,10 @@ def validated_targets(dashboard: dict) -> dict[str, Target]:
             "z_score": p.get("z_score"), "signal_state": p.get("signal_state"),
             "half_life_sessions": p.get("half_life"), "train_p_value": p.get("train_p_value"),
             "oos_sharpe": oos.get("sharpe_ratio"), "oos_max_drawdown": oos.get("max_drawdown"),
-            "oos_sessions": oos.get("num_trading_days"),
+            "oos_sessions": oos.get("num_trading_days"), "deflated_sharpe": p.get("deflated_sharpe"),
             "exit_rule": (
-                f"Exit when |z| ≤ {PAIR_Z_EXIT}, stop when |z| ≥ {PAIR_Z_STOP}, "
-                f"or after {PAIR_MAX_HOLDING_DAYS} sessions in the trade"
+                f"Exit when |z| ≤ {ZSCORE_EXIT}, stop when |z| ≥ {ZSCORE_STOP}, "
+                f"or after {MAX_HOLDING_DAYS} sessions in the trade"
             ),
         }
         base = (
@@ -578,7 +575,7 @@ def validated_targets(dashboard: dict) -> dict[str, Target]:
             f"entry hedge {h:.4f}, z = {p.get('z_score')}); validated: OOS Sharpe {oos.get('sharpe_ratio')}, "
             f"max DD {oos.get('max_drawdown')}"
         )
-        for sym, w in ((p["x"], pos / denom / n), (p["y"], -pos * h / denom / n)):
+        for sym, w in ((p["x"], legs["x"] / n), (p["y"], legs["y"] / n)):
             _merge(out, Target(sym, w, base, f"pair:{p['pair']}", p.get("signal_date"), facts))
     return out
 
@@ -692,6 +689,13 @@ def _default_signals() -> dict:
     return live_dashboard_cache.get()
 
 
+def _same_engine(snapshot: Optional[dict]) -> Optional[dict]:
+    """The snapshot, unless other engine rules produced it (then recompute, never trade it)."""
+    from app.quant.live_dashboard import ENGINE_VERSION
+
+    return snapshot if snapshot and snapshot.get("engine_version") == ENGINE_VERSION else None
+
+
 def _signals_as_of(day: date) -> dict:
     """Recompute the live engine on completed bars through ``day`` only (~30 s)."""
     from app.quant.live_dashboard import compute_live_dashboard
@@ -791,7 +795,7 @@ class PaperEngine:
         else:
             # Intraday the live engine recomputes on a still-forming bar; fills
             # use the last completed close instead (signal t → fill t+1).
-            dashboard = self.ledger.latest_snapshot() or dashboard
+            dashboard = _same_engine(self.ledger.latest_snapshot()) or dashboard
         dashboard = self._ensure_last_close(dashboard, now)
         signal_ok, signal_note = signal_status(dashboard, now)
         targets = {b: TARGET_BUILDERS[b](dashboard) if dashboard else {} for b in self.books}
@@ -838,15 +842,16 @@ class PaperEngine:
 
     def _ensure_last_close(self, dashboard: dict, now: datetime) -> dict:
         """
-        If the signals predate the last completed session (e.g. the server was
-        down on that day), compute that close's signals from completed bars
-        only. Done only during a session, when fills are possible.
+        If there are no completed-close signals for the last session (e.g. the
+        server was down on that day, or the only snapshot came from an older
+        engine), compute that close's signals from completed bars only. Done only during a session, when fills are possible.
         """
         expected = last_completed_session(now).isoformat()
         as_of = dashboard.get("as_of")
-        if (as_of and as_of >= expected) or not in_session(now):
+        complete = bool(as_of) and as_of >= expected and not dashboard.get("provisional")
+        if complete or not in_session(now):
             return dashboard
-        cached = self.ledger.snapshot_for(expected)
+        cached = _same_engine(self.ledger.snapshot_for(expected))
         if cached:
             return cached
         if self.signals_as_of is None:

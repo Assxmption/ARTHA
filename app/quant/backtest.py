@@ -41,6 +41,15 @@ logger = logging.getLogger(__name__)
 MIN_OOS_SHARPE = 1.0
 MAX_OOS_DRAWDOWN = 0.25  # 25%
 MIN_OOS_TRADING_DAYS = 504  # ~2 years
+# When the best of several candidates is chosen on the same OOS window, the
+# Sharpe gate alone rewards luck; the deflated Sharpe ratio must also exceed this.
+MIN_DEFLATED_SHARPE = 0.95
+
+RISK_FREE_RATE = 0.06  # India 10Y ~6%
+
+
+def daily_risk_free(annual_rate: float = RISK_FREE_RATE) -> float:
+    return (1 + annual_rate) ** (1 / 252) - 1
 
 # Default transaction costs
 DEFAULT_BROKERAGE_BPS = 5  # 0.05% per trade
@@ -144,7 +153,7 @@ class WalkForwardResult:
 def compute_metrics(
     returns: pd.Series,
     trades: Optional[pd.Series] = None,
-    risk_free_rate: float = 0.06,  # India 10Y ~6%
+    risk_free_rate: float = RISK_FREE_RATE,
 ) -> BacktestMetrics:
     """
     Compute comprehensive backtest metrics from a return series.
@@ -187,7 +196,7 @@ def compute_metrics(
     ann_vol = daily_vol * np.sqrt(252)
 
     # ── Sharpe ratio ────────────────────────────────────────────────
-    daily_rf = (1 + risk_free_rate) ** (1 / 252) - 1
+    daily_rf = daily_risk_free(risk_free_rate)
     excess_returns = returns - daily_rf
 
     if ann_vol > 1e-10:

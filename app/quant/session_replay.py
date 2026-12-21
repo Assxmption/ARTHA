@@ -136,9 +136,13 @@ def returns_vs_prev_close(minute_closes: pd.DataFrame, prev_close: pd.Series, se
     return rets.fillna(0.0)
 
 
-def pair_return(rets: pd.DataFrame, a: str, b: str, position: int, hedge: float) -> pd.Series:
-    """Same spread-return convention as statarb_backtest.backtest_pair."""
-    return position * (rets[a] - hedge * rets[b]) / (1 + abs(hedge))
+def pair_return(rets, a: str, b: str, legs: dict[str, float]):
+    """
+    Return on the pair's capital, given the signed leg weights at the previous
+    close (``leg_weights_after_close``).  Works on a frame of returns or on one
+    row of them.
+    """
+    return legs["x"] * rets[a] + legs["y"] * rets[b]
 
 
 def _drawdown(curve: pd.Series) -> float:
@@ -195,7 +199,7 @@ def replay_session(
     raw_curve = sum((rets[s] * w for s, w in held.items()), pd.Series(0.0, index=rets.index))
     book_curve = raw_curve * scale
     pair_curves = {
-        p["pair"]: pair_return(rets, p["x"], p["y"], p["position_after_close"], p["entry_hedge_ratio"])
+        p["pair"]: pair_return(rets, p["x"], p["y"], p["leg_weights_after_close"])
         for p in open_pairs if p["x"] in rets and p["y"] in rets
     }
     nifty_curve = rets[BENCHMARK] if BENCHMARK in rets else None
@@ -206,8 +210,7 @@ def replay_session(
     book_eod = float(sum(contributions.values()))
     nifty_eod = float(eod[BENCHMARK]) if BENCHMARK in eod and np.isfinite(eod[BENCHMARK]) else None
     pair_eod = {
-        p["pair"]: float(p["position_after_close"] * (eod[p["x"]] - p["entry_hedge_ratio"] * eod[p["y"]])
-                         / (1 + abs(p["entry_hedge_ratio"])))
+        p["pair"]: float(pair_return(eod, p["x"], p["y"], p["leg_weights_after_close"]))
         for p in open_pairs
     }
 

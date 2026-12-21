@@ -13,6 +13,7 @@ import pytest
 from app.data import nse_calendar as cal
 from app.quant import paper_book as pb
 from app.quant import paper_report as pr
+from app.quant.live_dashboard import ENGINE_VERSION
 
 IST = pb.IST
 OPEN_DAY = datetime(2026, 11, 25, 10, 0, tzinfo=IST)   # Wednesday, regular session
@@ -63,6 +64,7 @@ def test_replay_cash_realized_cost_and_open_dates():
 
 def _pair(x, y, pos, hedge, validated=True, sharpe=1.3):
     return {"pair": f"{x}/{y}", "x": x, "y": y, "position_after_close": pos, "entry_hedge_ratio": hedge,
+            "leg_weights_after_close": {"x": pos * 0.7, "y": -pos * 0.3} if pos else None,
             "hedge_ratio": hedge, "z_score": 0.9, "signal_state": "NEUTRAL", "signal_date": "2026-11-23",
             "half_life": 10.7, "train_p_value": 0.0002, "validated": validated,
             "oos": {"sharpe_ratio": sharpe, "max_drawdown": 0.07, "num_trading_days": 504}}
@@ -70,7 +72,7 @@ def _pair(x, y, pos, hedge, validated=True, sharpe=1.3):
 
 def _dashboard(pairs=None, book=None, scale=0.9, as_of="2026-11-23", provisional=False):
     return {
-        "as_of": as_of, "provisional": provisional,
+        "as_of": as_of, "provisional": provisional, "engine_version": ENGINE_VERSION,
         "pairs": {"pairs": pairs if pairs is not None else [_pair("KOTAKBANK", "PNB", -1, 1.5)]},
         "portfolio": {
             "book_weights": book if book is not None else {"TCS": 0.04, "INFY": -0.02},
@@ -85,9 +87,8 @@ def _dashboard(pairs=None, book=None, scale=0.9, as_of="2026-11-23", provisional
 
 def test_validated_targets_follow_backtest_leg_definition():
     t = pb.validated_targets(_dashboard())
-    # position −1, h = 1.5: A = −1/2.5, B = +1.5/2.5 of the pair's capital
-    assert t["KOTAKBANK"].weight == pytest.approx(-0.4)
-    assert t["PNB"].weight == pytest.approx(0.6)
+    assert t["KOTAKBANK"].weight == pytest.approx(-0.7)   # exactly the backtest's own leg sizes
+    assert t["PNB"].weight == pytest.approx(0.3)
     assert "validated" in t["KOTAKBANK"].reason and t["PNB"].signal_ref == "pair:KOTAKBANK/PNB"
     assert "Exit when |z| ≤ 0.5" in t["PNB"].facts["exit_rule"]
 
@@ -98,8 +99,15 @@ def test_validated_targets_split_capital_and_skip_flat_or_unvalidated():
     ])
     t = pb.validated_targets(d)
     assert set(t) == {"A", "B"}                       # flat pair holds cash, unvalidated never traded
-    assert t["A"].weight == pytest.approx(0.25)       # 1/2 capital per validated pair, 1/(1+1) per leg
-    assert t["B"].weight == pytest.approx(-0.25)
+    assert t["A"].weight == pytest.approx(0.35)       # half the capital per validated pair
+    assert t["B"].weight == pytest.approx(-0.15)
+
+
+@pytest.mark.parametrize("missing", ["entry_hedge_ratio", "leg_weights_after_close"])
+def test_open_pair_without_its_sizes_is_an_error_not_an_exit(missing):
+    broken = _pair("A", "B", 1, 1.0) | {missing: None}
+    with pytest.raises(ValueError, match="A/B"):
+        pb.validated_targets(_dashboard(pairs=[broken]))
 
 
 def test_shadow_targets_scale_and_sleeve_attribution():
@@ -138,10 +146,10 @@ def test_cycle_places_orders_matching_targets(tmp_path):
     assert r["traded"] and r["session_open"]
     by = {(o["book"], o["symbol"]): o for o in r["orders"]}
     k = by[("validated", "KOTAKBANK")]
-    assert k["side"] == "SELL" and k["quantity"] == int(0.4 * 1e7 / 500)
+    assert k["side"] == "SELL" and k["quantity"] == int(0.7 * 1e7 / 500)
     assert k["fill_price"] == pytest.approx(500 * (1 - 15 / 10_000))
     p = by[("validated", "PNB")]
-    assert p["side"] == "BUY" and p["quantity"] == int(0.6 * 1e7 / 150)
+    assert p["side"] == "BUY" and p["quantity"] == int(0.3 * 1e7 / 150)
     assert p["fill_price"] == pytest.approx(150 * 1.0015)
     assert p["price_source"] == "test" and p["signal_as_of"] == "2026-11-23"
     assert by[("shadow", "TCS")]["quantity"] == int(0.036 * 1e7 / 2500)
@@ -155,6 +163,18 @@ def test_cycle_is_idempotent(tmp_path):
     eng, _, _ = _engine(tmp_path)
     assert eng.run_cycle()["orders"]
     assert eng.run_cycle()["orders"] == []
+
+
+def test_snapshot_from_older_engine_rules_is_recomputed_not_traded(tmp_path):
+    """An upgrade must not trade pairs that only the previous gate accepted."""
+    old = _dashboard() | {"engine_version": "live-2"}
+    fresh, calls = _dashboard(pairs=[]), []
+    eng, _, _ = _engine(tmp_path, dashboard=_dashboard(as_of="2026-11-25", provisional=True),
+                        signals_as_of=lambda day: calls.append(day) or fresh)
+    eng.ledger.save_snapshot(old, OPEN_DAY)
+    r = eng.run_cycle()
+    assert calls == [date(2026, 11, 23)]
+    assert r["traded"] and {o["book"] for o in r["orders"]} == {"shadow"}
 
 
 def test_no_orders_on_holiday_weekend_or_after_close(tmp_path):

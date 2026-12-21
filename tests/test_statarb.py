@@ -221,3 +221,34 @@ class TestPairDiscovery:
         a, _ = _make_cointegrated_pair(n=500)
         pairs = discover_pairs({"A": a})
         assert pairs == []
+
+
+class TestUnitRootRequirement:
+    """Engle-Granger is only meaningful when neither leg is already stationary."""
+
+    @staticmethod
+    def _stationary(n=800, seed=3):
+        rng, x = np.random.RandomState(seed), np.zeros(n)
+        for i in range(1, n):
+            x[i] = 0.9 * x[i - 1] + rng.randn()
+        return pd.Series(100 + x, index=pd.bdate_range("2020-01-01", periods=n))
+
+    def test_stationary_leg_is_never_cointegrated(self):
+        stationary = self._stationary()
+        walk = pd.Series(100 + np.cumsum(np.random.RandomState(5).randn(800)), index=stationary.index)
+        result = run_cointegration_test(stationary, walk, "KOTAKLIKE", "WALK")
+        assert result.p_value < 0.05            # the raw test is fooled ...
+        assert result.is_cointegrated is False  # ... the pair is still rejected
+
+    def test_discovery_drops_stationary_and_constant_symbols(self):
+        a, b = _make_cointegrated_pair(n=800)
+        flat = pd.Series(100.0, index=a.index)
+        pairs = discover_pairs({"A": a, "B": b, "STAT": self._stationary(), "FLAT": flat})
+        assert {(p.symbol_a, p.symbol_b) for p in pairs} == {("A", "B")}
+
+
+def test_missing_kalman_dependency_fails_instead_of_leaking_future_prices(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pykalman", None)
+    a, b = _make_cointegrated_pair()
+    with pytest.raises(ImportError):
+        kalman_hedge_ratio(a, b)

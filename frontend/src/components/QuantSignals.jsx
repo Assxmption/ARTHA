@@ -140,9 +140,10 @@ export default function QuantSignals() {
               <tbody>
                 {[
                   ['Pairs tested (train)', pairs?.total_scanned],
+                  ['Dropped: price already mean-reverting', pairs?.excluded_stationary?.length],
                   ['Cointegrated (p < 0.05)', pairs?.cointegrated],
                   ['OOS backtested', pairs?.backtested],
-                  ['Passed OOS gate', pairs?.validated],
+                  ['Passed full gate', pairs?.validated],
                 ].map(([label, val], idx) => (
                   <tr key={label} className={`border-b border-[#255144]/30 ${idx % 2 === 0 ? 'bg-[#13231E]' : 'bg-[#0E1A16]'}`}>
                     <td className="p-3 text-[#94c2b2] uppercase text-[10px]">{label}</td>
@@ -156,7 +157,8 @@ export default function QuantSignals() {
                 At p &lt; 0.05, about {Math.round(pairs.total_scanned * 0.05)} of {pairs.total_scanned} pairs would look
                 cointegrated by chance alone. Only pairs that then pass the out-of-sample gate
                 (Sharpe ≥ {pairs?.gate?.min_oos_sharpe}, max DD ≤ {(pairs?.gate?.max_oos_drawdown ?? 0) * 100}%,
-                {' '}{pairs?.gate?.min_oos_sessions} sessions) are marked validated.
+                {' '}{pairs?.gate?.min_oos_sessions} sessions) and beat what luck would give the best of the
+                {' '}{pairs.backtested} backtested (deflated Sharpe above {pairs?.gate?.min_deflated_sharpe_pairs}) are marked validated.
               </p>
             )}
             {pairs?.windows && (
@@ -180,7 +182,7 @@ export default function QuantSignals() {
           <div className="flex-1 overflow-auto">
           <div className="min-w-[640px]">
           <div className="grid grid-cols-7 gap-2 p-3 border-b border-[#255144]/30 bg-[#13231E] sticky top-0 z-10">
-            {['Asset X', 'Asset Y', 'Z-Score', 'Half-Life', 'OOS Sharpe', 'OOS Gate', 'Spread'].map((h, i) => (
+            {['Asset X', 'Asset Y', 'Z-Score', 'Half-Life', 'OOS Sharpe', 'Full Gate', 'Spread'].map((h, i) => (
               <div key={h} className={`font-mono text-[10px] uppercase text-[#94c2b2] ${i >= 2 ? 'text-right' : ''}`}>{h}</div>
             ))}
           </div>
