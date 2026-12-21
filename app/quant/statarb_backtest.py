@@ -26,20 +26,40 @@ import numpy as np
 import pandas as pd
 
 from app.quant.statarb import (
+    MAX_HOLDING_DAYS,
+    ZSCORE_ENTRY,
+    ZSCORE_EXIT,
+    ZSCORE_STOP,
     test_cointegration,
     generate_pair_signals,
     discover_pairs,
     PairSignal,
     CointPair,
 )
-from app.quant.backtest import compute_metrics
+from app.quant.backtest import DEFAULT_BROKERAGE_BPS, DEFAULT_IMPACT_BPS, compute_metrics
 
 logger = logging.getLogger(__name__)
 
-# Transaction costs (realistic for Indian retail)
-BROKERAGE_BPS = 5    # 0.05% per leg per trade
-IMPACT_BPS = 10      # 0.10% estimated market impact per leg
-TOTAL_COST_BPS = (BROKERAGE_BPS + IMPACT_BPS) * 2  # Both legs, round-trip
+# Cost of trading once, in bp of the notional traded.  Both legs together are
+# one unit of gross capital, so this is charged once at entry and once at exit.
+COST_BPS_PER_SIDE = DEFAULT_BROKERAGE_BPS + DEFAULT_IMPACT_BPS
+
+
+def pair_leg_weights(
+    position: int, hedge: float, price_a: float, price_b: float,
+    entry_price_a: float, entry_price_b: float,
+) -> tuple[float, float]:
+    """
+    Signed value of each leg as a fraction of the capital put in at entry.
+
+    The spread is ``A − h·B`` in prices, so one share of A is held against h
+    shares of B.  Sizing the legs 1 : h by *value* instead would trade a
+    different spread from the one that was tested.
+    """
+    gross = entry_price_a + abs(hedge) * entry_price_b
+    if not (np.isfinite(gross) and gross > 0):
+        raise ValueError(f"invalid entry prices for a pair: {entry_price_a}, {entry_price_b}, hedge {hedge}")
+    return position * price_a / gross, -position * hedge * price_b / gross
 
 
 @dataclass
@@ -62,6 +82,9 @@ class PairBacktestResult:
     # replay know exactly what was open going into the next session.
     positions: Optional[pd.Series] = None
     entry_hedge: Optional[pd.Series] = None
+    # Signed leg values after each close (columns "a", "b"), as fractions of
+    # the pair's capital; zero when flat.
+    leg_weights: Optional[pd.DataFrame] = None
 
 
 def backtest_pair(
@@ -72,10 +95,10 @@ def backtest_pair(
     capital_per_leg: float = 10_00_000,  # ₹10L per leg
     lookback: int = 60,
     use_kalman: bool = True,
-    z_entry: float = 2.0,
-    z_exit: float = 0.5,
-    z_stop: float = 4.0,
-    max_holding_days: int = 60,
+    z_entry: float = ZSCORE_ENTRY,
+    z_exit: float = ZSCORE_EXIT,
+    z_stop: float = ZSCORE_STOP,
+    max_holding_days: int = MAX_HOLDING_DAYS,
 ) -> PairBacktestResult:
     """
     Backtest a mean-reversion pairs trading strategy.
@@ -128,10 +151,11 @@ def backtest_pair(
 
     # Simulate trades
     position = 0  # +1 = long A short B, -1 = short A long B, 0 = flat
-    entry_spread = 0.0
-    entry_date_idx = 0
     days_in_trade = 0
     entry_hedge_ratio = 0.0
+    entry_a = entry_b = 0.0
+    trade_pnl = 0.0  # Running P&L of the open trade, entry and exit costs included
+    cost = COST_BPS_PER_SIDE / 10_000
     trades: list[float] = []  # Per-trade returns
     holding_days: list[int] = []
 
@@ -139,6 +163,7 @@ def backtest_pair(
     daily_pnl = pd.Series(0.0, index=dates)
     positions = pd.Series(0, index=dates, dtype=int)
     entry_hedges = pd.Series(np.nan, index=dates, dtype=float)
+    leg_weights = pd.DataFrame(0.0, index=dates, columns=["a", "b"])
 
     for i, sig in enumerate(signals):
         if i == 0:
@@ -149,17 +174,17 @@ def backtest_pair(
         prev_b = float(price_b.iloc[i - 1])
         curr_a = float(price_a.iloc[i])
         curr_b = float(price_b.iloc[i])
-        hr = entry_hedge_ratio if position != 0 else hedge_ratios[i]
 
         if position != 0:
             days_in_trade += 1
 
-            # Daily spread return
-            # Long A Short B: profit from (A going up, B going down)
-            ret_a = (curr_a - prev_a) / prev_a if prev_a > 0 else 0
-            ret_b = (curr_b - prev_b) / prev_b if prev_b > 0 else 0
-            spread_ret = position * (ret_a - hr * ret_b) / (1 + abs(hr))
+            # Share counts are fixed at entry, so the day's return is the
+            # change in value of both legs over the capital put in.
+            before = pair_leg_weights(position, entry_hedge_ratio, prev_a, prev_b, entry_a, entry_b)
+            after = pair_leg_weights(position, entry_hedge_ratio, curr_a, curr_b, entry_a, entry_b)
+            spread_ret = sum(after) - sum(before)
             daily_pnl.iloc[i] = spread_ret
+            trade_pnl += spread_ret
 
             # Check exit conditions
             should_exit = (
@@ -172,11 +197,8 @@ def backtest_pair(
             )
 
             if should_exit:
-                # Close position and charge the exit half of the round-trip
-                # cost in the daily equity curve as well as the trade record.
-                daily_pnl.iloc[i] -= TOTAL_COST_BPS / 10000 / 2
-                trade_return = daily_pnl.iloc[entry_date_idx + 1: i + 1].sum()
-                trades.append(trade_return)
+                daily_pnl.iloc[i] -= cost
+                trades.append(trade_pnl - cost)
                 holding_days.append(days_in_trade)
                 position = 0
                 days_in_trade = 0
@@ -185,28 +207,26 @@ def backtest_pair(
         if position == 0:
             if signal_types[i] == "LONG_A_SHORT_B":
                 position = 1
-                entry_date_idx = i
-                days_in_trade = 0
-                entry_hedge_ratio = float(hedge_ratios[i])
-                # Entry cost
-                daily_pnl.iloc[i] -= TOTAL_COST_BPS / 10000 / 2  # Half on entry
             elif signal_types[i] == "SHORT_A_LONG_B":
                 position = -1
-                entry_date_idx = i
+            if position != 0:
                 days_in_trade = 0
                 entry_hedge_ratio = float(hedge_ratios[i])
-                daily_pnl.iloc[i] -= TOTAL_COST_BPS / 10000 / 2
+                entry_a, entry_b = curr_a, curr_b
+                daily_pnl.iloc[i] -= cost
+                trade_pnl = -cost
 
         positions.iloc[i] = position
         if position != 0:
             entry_hedges.iloc[i] = entry_hedge_ratio
+            leg_weights.iloc[i] = pair_leg_weights(position, entry_hedge_ratio, curr_a, curr_b, entry_a, entry_b)
 
     # Force-close an open position at the final available observation so the
     # daily equity curve and trade accounting use the same realized horizon.
     if position != 0 and len(signals) > 1:
         last_index = len(signals) - 1
-        daily_pnl.iloc[last_index] -= TOTAL_COST_BPS / 10000 / 2
-        trades.append(float(daily_pnl.iloc[entry_date_idx + 1:last_index + 1].sum()))
+        daily_pnl.iloc[last_index] -= cost
+        trades.append(trade_pnl - cost)
         holding_days.append(days_in_trade)
 
     # Compute metrics from compounded wealth, not arithmetic cumulative P&L.
@@ -233,6 +253,7 @@ def backtest_pair(
         daily_returns=daily_pnl,
         positions=positions,
         entry_hedge=entry_hedges,
+        leg_weights=leg_weights,
     )
 
 

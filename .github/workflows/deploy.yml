@@ -1,0 +1,200 @@
+name: Deploy
+
+# Push to main (or run manually for any ref): test -> build linux/amd64 image
+# -> push to GHCR as :<sha> and :latest -> SSH to the VM -> recreate the stack
+# -> wait up to 3 minutes for readiness -> roll back to the previous image if
+# it never gets ready.
+#
+# Repository settings used:
+#   secrets  DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY,
+#            DEPLOY_KNOWN_HOSTS (optional; `ssh-keyscan <host>` output; without it
+#            the host key is trusted on first use each run)
+#   vars     ARTHA_DOMAIN, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY (public
+#            values the frontend build inlines)
+
+on:
+  push:
+    branches: [main]
+    # Staging / first deploys from a branch before it is merged: push a tag
+    # like deploy-2026-12-06 (workflow_dispatch only works once this file is on main).
+    tags: ['deploy-*']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or SHA to deploy
+        required: true
+        default: main
+      health_path:
+        description: Path that must return 200 before the deploy counts as good
+        required: true
+        default: /api/health/ready
+
+permissions:
+  contents: read
+
+# One deploy at a time; never cancel one half-way.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+
+  build:
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - name: Resolve commit and image name
+        id: meta
+        run: |
+          # For a manual deploy of another ref, github.sha is the default
+          # branch's commit; the checked-out HEAD is the one being shipped.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          build-args: |
+            GIT_COMMIT=${{ steps.meta.outputs.sha }}
+            VITE_SUPABASE_URL=${{ vars.VITE_SUPABASE_URL }}
+            VITE_SUPABASE_ANON_KEY=${{ vars.VITE_SUPABASE_ANON_KEY }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: https://${{ vars.ARTHA_DOMAIN }}
+    env:
+      TAG: ${{ needs.build.outputs.sha }}
+      DOMAIN: ${{ vars.ARTHA_DOMAIN }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      HEALTH_PATH: ${{ inputs.health_path || '/api/health/ready' }}
+    steps:
+      # The deploy key is locked on the VM to /opt/artha/bin/ssh-gate, which only
+      # runs named deploy commands (ping, login, logout, logs, snapshot, up,
+      # rollback, check, prune). Nothing here gets, or needs, a shell.
+      - name: Configure SSH
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          for v in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DOMAIN; do
+            [ -n "${!v}" ] || { echo "::error::$v is not set"; exit 1; }
+          done
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$DEPLOY_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_KNOWN_HOSTS not set; trusting the host key seen now"
+            ssh-keyscan -T 20 -t ed25519,ecdsa,rsa "$DEPLOY_HOST" > ~/.ssh/known_hosts
+          fi
+          cat > ~/.ssh/config <<EOF
+          Host vm
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            IdentityFile ~/.ssh/id_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 20
+            ServerAliveInterval 15
+            ServerAliveCountMax 4
+          EOF
+          ssh vm ping
+
+      - name: Log the VM in to GHCR (job-scoped token)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | ssh vm login "$GITHUB_ACTOR"
+
+      - name: Deploy, wait for readiness, roll back on failure
+        run: |
+          remote() { ssh vm "$@"; }
+
+          # Public HTTPS once DNS points at the VM. Before that Caddy has no
+          # certificate, and plain http://<ip> with a Host header only gets
+          # Caddy's redirect to HTTPS, so ask the app from inside the VM.
+          domain_ip="$(getent ahostsv4 "$DOMAIN" | awk 'NR==1 {print $1}' || true)"
+          host_ip="$(getent ahostsv4 "$DEPLOY_HOST" | awk 'NR==1 {print $1}' || true)"
+          if [ -n "$domain_ip" ] && [ "$domain_ip" = "$host_ip" ]; then
+            echo "Health via https://$DOMAIN$HEALTH_PATH"
+            status() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$DOMAIN$HEALTH_PATH" || true; }
+          else
+            echo "::warning::$DOMAIN does not resolve to $DEPLOY_HOST yet; checking from inside the VM"
+            status() { remote check "$HEALTH_PATH"; }
+          fi
+
+          wait_ready() { # up to 3 minutes
+            local deadline=$((SECONDS + 180)) code=""
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              code="$(status)"
+              echo "  $(date -u +%T) $HEALTH_PATH -> ${code:-none}"
+              [ "$code" = "200" ] && return 0
+              sleep 10
+            done
+            return 1
+          }
+
+          previous="$(remote snapshot)"
+          echo "Running before deploy: ${previous:-nothing (first deploy)}"
+          echo "Deploying: $TAG"
+          if ! remote up "$TAG"; then
+            echo "::error::pull or recreate of $TAG failed"
+          elif wait_ready; then
+            echo "::notice::Deployed $TAG (previous: ${previous:-none})"
+            remote prune
+            exit 0
+          fi
+
+          echo "::error::$TAG is not serving (not ready within 3 minutes, or it never started)"
+          remote logs || true
+          if [ -n "$previous" ]; then
+            echo "Rolling back to the image that was running ($previous)"
+            remote rollback
+            if wait_ready; then
+              echo "::warning::Rolled back to $previous; it is ready"
+            else
+              echo "::error::Rolled back to $previous, but it is not ready either"
+            fi
+          else
+            echo "::error::First deploy, nothing to roll back to"
+          fi
+          exit 1
+
+      - name: Log the VM out of GHCR
+        if: always()
+        run: ssh vm logout || true

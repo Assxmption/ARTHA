@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly ARTHA backup (03:00 IST, markets closed)
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Kolkata
+RandomizedDelaySec=15min
+# Run at next boot if the VM was off at 03:00.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

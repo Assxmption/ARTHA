@@ -31,6 +31,7 @@ from typing import Optional, Type, TypeVar
 
 from pydantic import BaseModel
 
+from app.db import get_pool, normalize_url
 from app.factstore.schemas import (
     BaseFact,
     FactType,
@@ -86,30 +87,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 )
 """
 
-_CREATE_TABLE_POSTGRES = """
-CREATE TABLE IF NOT EXISTS facts (
-    fact_id     TEXT PRIMARY KEY,
-    job_id      TEXT NOT NULL,
-    fact_type   TEXT NOT NULL,
-    source      TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL,
-    data_json   JSONB NOT NULL
-)
-"""
-
-_CREATE_JOBS_POSTGRES = """
-CREATE TABLE IF NOT EXISTS jobs (
-    job_id        TEXT PRIMARY KEY,
-    symbol        TEXT NOT NULL,
-    status        TEXT NOT NULL,
-    current_stage TEXT,
-    stages_json   JSONB NOT NULL,
-    error         TEXT,
-    attempt_count INTEGER NOT NULL DEFAULT 1,
-    created_at    TIMESTAMPTZ NOT NULL,
-    updated_at    TIMESTAMPTZ NOT NULL
-)
-"""
+# Postgres DDL lives in migrations/postgres/001_core.sql (applied by app/db.py).
 
 _CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_facts_job_id ON facts (job_id)",
@@ -154,9 +132,9 @@ class FactStore:
             self._db_path = db_path
             self._pg_dsn = None
         elif db_url is not None:
-            if db_url.startswith("postgresql://") or db_url.startswith("postgres://"):
+            if normalize_url(db_url):
                 self._backend = "postgres"
-                self._pg_dsn = db_url
+                self._pg_dsn = normalize_url(db_url)
                 self._db_path = None
             else:
                 self._backend = "sqlite"
@@ -165,9 +143,9 @@ class FactStore:
         else:
             # Auto-detect from environment
             env_url = os.getenv("DATABASE_URL", "").strip()
-            if env_url and (env_url.startswith("postgresql://") or env_url.startswith("postgres://")):
+            if normalize_url(env_url):
                 self._backend = "postgres"
-                self._pg_dsn = env_url
+                self._pg_dsn = normalize_url(env_url)
                 self._db_path = None
             else:
                 self._backend = "sqlite"
@@ -199,26 +177,15 @@ class FactStore:
         return conn
 
     def _get_pg_conn(self):
-        """Return a Postgres connection from the pool."""
+        """Return a connection from the shared, process-wide pool (app/db.py)."""
         if self._pg_pool is None:
-            try:
-                import psycopg2
-                from psycopg2 import pool as pg_pool
-
-                self._pg_pool = pg_pool.ThreadedConnectionPool(
-                    minconn=1,
-                    maxconn=10,
-                    dsn=self._pg_dsn,
-                )
-            except ImportError:
-                raise RuntimeError(
-                    "psycopg2 is required for Postgres backend. "
-                    "Install with: pip install psycopg2-binary"
-                )
+            # Shared pool: timeouts, keepalives, TLS, schema search_path, and the
+            # versioned migrations (migrations/postgres) applied once per process.
+            self._pg_pool = get_pool(self._pg_dsn)
         return self._pg_pool.getconn()
 
     def _put_pg_conn(self, conn):
-        """Return a Postgres connection to the pool."""
+        """Return a connection to the pool (rolled back if left mid-transaction)."""
         if self._pg_pool is not None:
             self._pg_pool.putconn(conn)
 
@@ -239,20 +206,10 @@ class FactStore:
                 conn.execute(idx_sql)
             conn.commit()
         else:
-            conn = self._get_pg_conn()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(_CREATE_TABLE_POSTGRES)
-                    cur.execute(_CREATE_JOBS_POSTGRES)
-                    cur.execute(
-                        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS "
-                        "attempt_count INTEGER NOT NULL DEFAULT 1"
-                    )
-                    for idx_sql in _CREATE_INDEXES:
-                        cur.execute(idx_sql)
-                conn.commit()
-            finally:
-                self._put_pg_conn(conn)
+            # Schema is owned by migrations/postgres/*.sql, applied once per
+            # process when the shared pool is created — never per construction
+            # (ALTER TABLE takes an exclusive lock).
+            self._put_pg_conn(self._get_pg_conn())
 
     # ── Write ───────────────────────────────────────────────────────────────
 
@@ -566,5 +523,5 @@ class FactStore:
                 conn.close()
                 self._local.conn = None
         elif self._pg_pool is not None:
-            self._pg_pool.closeall()
+            # The pool is shared process-wide (app/db.py); just drop our handle.
             self._pg_pool = None

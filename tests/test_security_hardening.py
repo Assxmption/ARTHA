@@ -106,7 +106,9 @@ def test_kite_status_hides_account_from_visitors(prod_auth, client, monkeypatch)
 
     monkeypatch.setattr(kr, "_kite_status_body", fake)
     public = client.get("/api/kite/status").json()
-    assert public == {"configured": True, "connected": True}
+    # Visitors never learn about the operator's account: they only see whether
+    # live data is on for THEM (their own Kite connection; none here).
+    assert public == {"configured": False, "connected": False, "personal": True}
     owner = {"Authorization": f"Bearer {_token(email='owner@example.com')}"}
     assert client.get("/api/kite/status", headers=owner).json()["user_id"] == "AB1234"
 
@@ -118,9 +120,16 @@ def test_production_config_check(monkeypatch):
     monkeypatch.setenv("AUTH_REQUIRED", "false")
     for var in ("SUPABASE_JWT_SECRET", "SUPABASE_URL", "VITE_SUPABASE_URL"):
         monkeypatch.delenv(var, raising=False)
-    assert len(check_production_config()) == 2
+    problems = " ".join(check_production_config())
+    assert "AUTH_REQUIRED" in problems and "SUPABASE_URL" in problems
     monkeypatch.setenv("AUTH_REQUIRED", "true")
     monkeypatch.setenv("SUPABASE_JWT_SECRET", SECRET)
+    # The rest of a production config (see tests/test_readiness.py for each one).
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://artha.example")
+    monkeypatch.setenv("ADMIN_EMAILS", "owner@example.com")
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", "1")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db.example:5432/postgres")
+    monkeypatch.delenv("KITE_API_KEY", raising=False)
     assert check_production_config() == []
 
 

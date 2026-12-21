@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from app.quant.statarb_backtest import pair_leg_weights
 import app.quant.live_dashboard as ld
 import app.quant.session_replay as sr
 from app.data.security_master import PointInTimeSecurityMaster
@@ -115,8 +116,11 @@ def test_returns_vs_prev_close_forward_fills_and_starts_flat():
 
 def test_pair_return_matches_backtester_convention():
     rets = pd.DataFrame({"A": [0.02], "B": [0.01]})
-    assert sr.pair_return(rets, "A", "B", 1, 0.5).iloc[0] == pytest.approx((0.02 - 0.005) / 1.5)
-    assert sr.pair_return(rets, "A", "B", -1, 0.5).iloc[0] == pytest.approx(-(0.02 - 0.005) / 1.5)
+    # Long 1 share of A at 500 against 1.5 of B at 150: gains 10 - 2.25 on 725 invested.
+    x, y = pair_leg_weights(1, 1.5, 500, 150, 500, 150)
+    legs = {"x": x, "y": y}
+    assert sr.pair_return(rets, "A", "B", legs).iloc[0] == pytest.approx((10 - 2.25) / 725)
+    assert float(sr.pair_return(rets.iloc[0], "A", "B", legs)) == pytest.approx((10 - 2.25) / 725)
 
 
 def test_sleeve_book_after_matches_backtester_schedule():

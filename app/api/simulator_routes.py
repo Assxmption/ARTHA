@@ -40,6 +40,89 @@ _simulations: dict[str, dict] = {}
 _sim_lock = threading.Lock()
 
 
+# ── Durable copy (Postgres only; local runs keep the in-memory behaviour) ─────
+
+def _db_enabled() -> bool:
+    from app import db
+
+    return db.is_postgres_configured()
+
+
+def _persist(sim_id: str) -> None:
+    """Write the simulation's current state through to Postgres (best effort)."""
+    if not _db_enabled():
+        return
+    import json as _json
+
+    from app import db
+
+    with _sim_lock:
+        snap = dict(_simulations.get(sim_id) or {})
+    if not snap:
+        return
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO simulations (sim_id, status, started_at, data, updated_at) VALUES (%s, %s, %s, %s, now()) "
+                "ON CONFLICT (sim_id) DO UPDATE SET status = excluded.status, data = excluded.data, updated_at = now()",
+                (sim_id, snap.get("status", "unknown"), float(snap.get("started_at", 0)), _json.dumps(snap, default=str)),
+            )
+
+    try:
+        db.get_pool().run(q)
+    except Exception as exc:
+        logger.warning("Could not persist simulation %s: %s", sim_id, type(exc).__name__)
+
+
+def _ensure_loaded(sim_id: str) -> bool:
+    """True if the simulation is known, loading it from Postgres after a restart."""
+    with _sim_lock:
+        if sim_id in _simulations:
+            return True
+    if not _db_enabled():
+        return False
+    import json as _json
+
+    from app import db
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT data FROM simulations WHERE sim_id = %s", (sim_id,))
+            return cur.fetchone()
+
+    try:
+        row = db.get_pool().run(q)
+    except Exception:
+        return False
+    if not row:
+        return False
+    data = _json.loads(row[0])
+    if data.get("status") in ("pending", "running"):
+        data["status"], data["error"] = "error", "Interrupted by a server restart"
+    with _sim_lock:
+        _simulations.setdefault(sim_id, data)
+    return True
+
+
+def _recent_from_db(limit: int = 50) -> list[dict]:
+    if not _db_enabled():
+        return []
+    import json as _json
+
+    from app import db
+
+    def q(conn):
+        with conn.cursor() as cur:
+            cur.execute("SELECT data FROM simulations ORDER BY started_at DESC LIMIT %s", (limit,))
+            return [r[0] for r in cur.fetchall()]
+
+    try:
+        return [_json.loads(d) for d in db.get_pool().run(q)]
+    except Exception:
+        return []
+
+
 # ── Request/Response Models ─────────────────────────────────────────────────
 
 class SimStartRequest(BaseModel):
@@ -63,6 +146,15 @@ class SimStartRequest(BaseModel):
 # ── Background simulation runner ────────────────────────────────────────────
 
 def _run_simulation(sim_id: str, capital: float, days: int, symbols: list[str], strategy_type: str = "EQUITY_LONG_ONLY"):
+    """Run simulation in background thread; the final state is persisted (Postgres)."""
+    try:
+        _run_simulation_inner(sim_id, capital, days, symbols, strategy_type)
+    finally:
+        _persist(sim_id)
+
+
+def _run_simulation_inner(sim_id: str, capital: float, days: int, symbols: list[str],
+                          strategy_type: str = "EQUITY_LONG_ONLY"):
     """Run simulation in background thread."""
     import numpy as np
     import pandas as pd
@@ -149,12 +241,18 @@ def _run_simulation(sim_id: str, capital: float, days: int, symbols: list[str], 
                 _simulations[sim_id]["progress"] = "Starting Multi-Strategy Engine..."
                 
             # Run the actual script
+            import os as _os
+            import sys as _sys
+
+            report_path = (Path(__file__).resolve().parents[2] / "data" / "Reports" / "simulations"
+                           / f"{sim_id}_multi_strategy.json")
             process = subprocess.Popen(
-                ["python", "scripts/run_multi_strategy_backtest.py"],
+                [_sys.executable, "scripts/run_multi_strategy_backtest.py"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                cwd=str(Path(__file__).resolve().parents[2])
+                cwd=str(Path(__file__).resolve().parents[2]),
+                env={**_os.environ, "ARTHA_REPORT_PATH": str(report_path)},
             )
             
             for line in iter(process.stdout.readline, ''):
@@ -175,13 +273,10 @@ def _run_simulation(sim_id: str, capital: float, days: int, symbols: list[str], 
             if retcode != 0:
                 raise Exception(f"Multi-strategy script failed with code {retcode}")
                 
-            # Read the latest report
-            reports_dir = Path("docs/backtest_reports")
-            reports = sorted(reports_dir.glob("multi_strategy_*.json"))
-            if not reports:
+            # Read this run's own report (explicit path, never "the latest file")
+            if not report_path.exists():
                 raise Exception("No backtest report found after running script")
-                
-            latest_report = reports[-1]
+            latest_report = report_path
             with open(latest_report, "r") as f:
                 report_data = json.load(f)
                 
@@ -242,12 +337,18 @@ def _run_simulation(sim_id: str, capital: float, days: int, symbols: list[str], 
                 _simulations[sim_id]["progress"] = "Starting Multi-Strategy Engine..."
                 
             # Run the actual script
+            import os as _os
+            import sys as _sys
+
+            report_path = (Path(__file__).resolve().parents[2] / "data" / "Reports" / "simulations"
+                           / f"{sim_id}_multi_strategy.json")
             process = subprocess.Popen(
-                ["python", "scripts/run_multi_strategy_backtest.py"],
+                [_sys.executable, "scripts/run_multi_strategy_backtest.py"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                cwd=str(Path(__file__).resolve().parents[2])
+                cwd=str(Path(__file__).resolve().parents[2]),
+                env={**_os.environ, "ARTHA_REPORT_PATH": str(report_path)},
             )
             
             for line in iter(process.stdout.readline, ''):
@@ -268,13 +369,10 @@ def _run_simulation(sim_id: str, capital: float, days: int, symbols: list[str], 
             if retcode != 0:
                 raise Exception(f"Multi-strategy script failed with code {retcode}")
                 
-            # Read the latest report
-            reports_dir = Path("docs/backtest_reports")
-            reports = sorted(reports_dir.glob("multi_strategy_*.json"))
-            if not reports:
+            # Read this run's own report (explicit path, never "the latest file")
+            if not report_path.exists():
                 raise Exception("No backtest report found after running script")
-                
-            latest_report = reports[-1]
+            latest_report = report_path
             with open(latest_report, "r") as f:
                 report_data = json.load(f)
                 
@@ -376,6 +474,7 @@ async def start_simulation(req: SimStartRequest, bg: BackgroundTasks, user=Depen
             "started_at": time.time(),
         }
     
+    _persist(sim_id)
     bg.add_task(_run_simulation, sim_id, req.capital, req.days, req.symbols, req.strategy_type)
     
     return {
@@ -388,6 +487,8 @@ async def start_simulation(req: SimStartRequest, bg: BackgroundTasks, user=Depen
 @router.get("/list")
 async def list_simulations():
     """List all simulations."""
+    for old in _recent_from_db():            # after a restart, show runs from the database too
+        _ensure_loaded(old.get("sim_id", ""))
     with _sim_lock:
         sims = []
         for sid, s in _simulations.items():
@@ -407,6 +508,7 @@ async def list_simulations():
 @router.get("/{sim_id}/status")
 async def get_simulation_status(sim_id: str):
     """Get simulation status and key metrics."""
+    _ensure_loaded(sim_id)
     with _sim_lock:
         if sim_id not in _simulations:
             raise HTTPException(404, f"Simulation {sim_id} not found")
@@ -441,6 +543,7 @@ async def get_simulation_status(sim_id: str):
 @router.get("/{sim_id}/trades")
 async def get_trades(sim_id: str, limit: int = 100, offset: int = 0):
     """Get the trade log."""
+    _ensure_loaded(sim_id)
     with _sim_lock:
         if sim_id not in _simulations:
             raise HTTPException(404, f"Simulation {sim_id} not found")
@@ -461,6 +564,7 @@ async def get_trades(sim_id: str, limit: int = 100, offset: int = 0):
 @router.get("/{sim_id}/positions")
 async def get_positions(sim_id: str):
     """Get current open positions."""
+    _ensure_loaded(sim_id)
     with _sim_lock:
         if sim_id not in _simulations:
             raise HTTPException(404, f"Simulation {sim_id} not found")
@@ -482,6 +586,7 @@ async def get_equity_curve(sim_id: str, sample: int = 0):
     
     Pass sample=N to downsample to N points (useful for large datasets).
     """
+    _ensure_loaded(sim_id)
     with _sim_lock:
         if sim_id not in _simulations:
             raise HTTPException(404, f"Simulation {sim_id} not found")
@@ -501,6 +606,7 @@ async def get_equity_curve(sim_id: str, sample: int = 0):
 @router.get("/{sim_id}/signals")
 async def get_current_signals(sim_id: str):
     """Get the signals from the last trading day."""
+    _ensure_loaded(sim_id)
     with _sim_lock:
         if sim_id not in _simulations:
             raise HTTPException(404, f"Simulation {sim_id} not found")

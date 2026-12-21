@@ -27,9 +27,10 @@ Most "AI trading" demos let a model invent numbers. In ARTHA, no LLM ever comput
 - The paper engine fills at live prices and charges the real Indian costs: STT, exchange and SEBI fees, stamp duty, GST and slippage.
 - No order is ever sent to a broker.
 
-**4. One validated signal (45 s).** KOTAKBANK/PNB stat-arb pair:
-- Out-of-sample Sharpe 1.31, max drawdown 6.6%, 504 sessions (source: `data_cache/live/dashboard.json`, recomputed daily).
-- It is currently **flat**: its backtest holds no position. So the validated books sit at their starting capital. Flat is the honest result.
+**4. The signal we un-validated (45 s).** KOTAKBANK/PNB stat-arb pair:
+- It once passed the gate, with an out-of-sample Sharpe of about 1.3. On re-examination it failed (re-validation of 20 December 2026).
+- KOTAKBANK's own price was already mean-reverting, so the pair test did not apply. It was also the best of 20 pairs tried, where luck alone would give about 1.67.
+- The gate now checks both. **No signal is validated today**, so the validated book holds cash.
 
 **5. Intraday research: rejected, with reasons (75 s).** Point to the *Why most retail intraday strategies fail* panel.
 - 4 predeclared hypotheses on 4 years of Kite 5-minute data: 30-min reversal, gap fade, market intraday momentum, intraday pairs. **None passed.**

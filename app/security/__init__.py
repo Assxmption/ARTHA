@@ -197,7 +197,7 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         # Skip rate limiting for health checks
-        if request.url.path in ("/health", "/api/health"):
+        if request.url.path in ("/health", "/api/health", "/api/health/ready"):
             return await call_next(request)
 
         ip = self._get_client_ip(request)

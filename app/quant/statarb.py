@@ -4,7 +4,9 @@ Statistical Arbitrage Engine
 Cointegration-based mean-reversion signals for NSE equity pairs.
 
 Design:
-  - Pair discovery via Engle-Granger cointegration test (statsmodels).
+  - Pair discovery via Engle-Granger cointegration test (statsmodels), after
+    checking that each leg has a unit root on its own.  A price that is already
+    stationary looks "cointegrated" with almost anything.
   - Kalman filter for adaptive hedge ratios (pykalman) — superior to
     static OLS because the hedge ratio drifts over time in real markets.
   - Z-score signal generation with dynamic half-life estimation.
@@ -39,10 +41,14 @@ _MIN_COINT_OBSERVATIONS = 252  # ~1 trading year
 # Default significance level for cointegration
 _COINT_P_VALUE_THRESHOLD = 0.05
 
-# Z-score thresholds for signal generation
-_ZSCORE_ENTRY = 2.0   # Enter when spread deviates by 2σ
-_ZSCORE_EXIT = 0.5    # Exit when spread reverts to 0.5σ
-_ZSCORE_STOP = 4.0    # Stop-loss at 4σ (relationship likely broken)
+# A leg whose ADF p-value is at or below this is already stationary.
+_UNIT_ROOT_P_VALUE = 0.05
+
+# Trading rule, shared by the signal generator, the backtester and the paper book.
+ZSCORE_ENTRY = 2.0   # Enter when spread deviates by 2σ
+ZSCORE_EXIT = 0.5    # Exit when spread reverts to 0.5σ
+ZSCORE_STOP = 4.0    # Stop-loss at 4σ (relationship likely broken)
+MAX_HOLDING_DAYS = 60
 
 
 @dataclass
@@ -74,15 +80,34 @@ class PairSignal:
 
 # ── Cointegration Testing ───────────────────────────────────────────────────────
 
+def has_unit_root(series: pd.Series) -> bool:
+    """
+    True if the ADF test cannot reject a unit root at 5 %.
+
+    Engle-Granger assumes both legs are non-stationary; a constant or already
+    mean-reverting price fails this and must not enter the test.
+    """
+    from statsmodels.tsa.stattools import adfuller
+
+    values = series.dropna().to_numpy(dtype=float)
+    if len(values) < _MIN_COINT_OBSERVATIONS or np.ptp(values) == 0:
+        return False
+    return bool(adfuller(values)[1] > _UNIT_ROOT_P_VALUE)
+
+
 def test_cointegration(
     series_a: pd.Series,
     series_b: pd.Series,
     symbol_a: str = "A",
     symbol_b: str = "B",
     p_threshold: float = _COINT_P_VALUE_THRESHOLD,
+    legs_have_unit_root: Optional[bool] = None,
 ) -> CointPair:
     """
     Test for cointegration between two price series using Engle-Granger.
+
+    ``is_cointegrated`` requires both a significant test and a unit root in
+    each leg; ``p_value`` is the Engle-Granger value on its own.
 
     Parameters
     ----------
@@ -92,6 +117,9 @@ def test_cointegration(
         Ticker labels for logging.
     p_threshold : float
         Significance level (default 0.05).
+    legs_have_unit_root : bool, optional
+        Result of ``has_unit_root`` for both legs if the caller already has it
+        (pair discovery tests each symbol once); computed here otherwise.
 
     Returns
     -------
@@ -131,7 +159,9 @@ def test_cointegration(
         "10%": float(critical_values[2]),
     }
 
-    is_coint = bool(p_value < p_threshold)
+    if legs_have_unit_root is None:
+        legs_have_unit_root = has_unit_root(aligned["a"]) and has_unit_root(aligned["b"])
+    is_coint = bool(p_value < p_threshold and legs_have_unit_root)
     if is_coint:
         logger.info(
             "Cointegrated pair found: %s-%s (p=%.4f, half-life=%.1f days, hedge=%.4f)",
@@ -214,12 +244,9 @@ def kalman_hedge_ratio(
     if len(aligned) < 20:
         return pd.Series(dtype=float, name="hedge_ratio")
         
-    try:
-        from pykalman import KalmanFilter
-    except ImportError:
-        logger.warning("pykalman not installed, falling back to static OLS")
-        hr = _ols_hedge_ratio(series_a.values, series_b.values)
-        return pd.Series(hr, index=series_a.index, name="hedge_ratio")
+    # No fallback: a full-sample OLS ratio would leak future prices into every
+    # earlier signal, so a missing dependency must fail loudly.
+    from pykalman import KalmanFilter
 
     # State: [hedge_ratio, intercept]
     # Observation: a_t = hedge_ratio * b_t + intercept + noise
@@ -284,9 +311,9 @@ def generate_pair_signals(
     symbol_b: str = "B",
     lookback: int = 60,
     use_kalman: bool = True,
-    z_entry: float = _ZSCORE_ENTRY,
-    z_exit: float = _ZSCORE_EXIT,
-    z_stop: float = _ZSCORE_STOP,
+    z_entry: float = ZSCORE_ENTRY,
+    z_exit: float = ZSCORE_EXIT,
+    z_stop: float = ZSCORE_STOP,
 ) -> list[PairSignal]:
     """
     Generate trading signals for a cointegrated pair.
@@ -397,9 +424,11 @@ def discover_pairs(
     list[CointPair]
         Cointegrated pairs sorted by p-value (most significant first).
     """
-    symbols = sorted(price_data.keys())
+    symbols = sorted(s for s, series in price_data.items() if has_unit_root(series))
     n = len(symbols)
     pairs: list[CointPair] = []
+    if n < len(price_data):
+        logger.info("Excluded %d symbols with a stationary or too short price series", len(price_data) - n)
 
     logger.info("Testing %d × %d = %d pairs for cointegration",
                 n, n, n * (n - 1) // 2)
@@ -412,6 +441,7 @@ def discover_pairs(
                 symbols[i],
                 symbols[j],
                 p_threshold,
+                legs_have_unit_root=True,
             )
 
             if (result.is_cointegrated

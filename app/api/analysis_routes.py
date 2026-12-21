@@ -249,7 +249,12 @@ async def _run_analysis_job(job_id: str, symbol: str, skip_llm: bool, keys: User
 
     loop = asyncio.get_event_loop()
     try:
-        result = await loop.run_in_executor(_executor, _run)
+        # Run as the requesting caller (operator / visitor / public): executor
+        # threads don't inherit context vars, and unscoped code is public.
+        import contextvars as _cv
+
+        ctx = _cv.copy_context()
+        result = await loop.run_in_executor(_executor, lambda: ctx.run(_run))
 
         _analysis_jobs[job_id].update({
             "status": result.get("status", "completed"),

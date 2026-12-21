@@ -20,12 +20,16 @@ RUN npm run build
 # ── Stage 2: Python API ──────────────────────────────────────────────────────
 FROM python:3.12-slim
 
+# Build provenance (deploy.yml passes the commit SHA).
+ARG GIT_COMMIT=unknown
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     APP_ENV=production \
     AUTH_REQUIRED=true \
-    PORT=8000
+    PORT=8000 \
+    GIT_COMMIT=${GIT_COMMIT}
 
 WORKDIR /app
 
@@ -40,6 +44,8 @@ COPY requirements.lock .
 RUN pip install --require-hashes -r requirements.lock
 
 COPY app/ app/
+# Run at request time by app/api/simulator_routes.py.
+COPY scripts/run_multi_strategy_backtest.py scripts/run_multi_strategy_backtest.py
 COPY docs/backtest_reports/ docs/backtest_reports/
 COPY --from=frontend /frontend/dist frontend/dist
 # Seed reference data (tracked in git). A named volume mounted on

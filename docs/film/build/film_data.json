@@ -1,0 +1,222 @@
+{
+ "windows": {
+  "train_start": "2021-11-12",
+  "train_end": "2024-11-11",
+  "test_start": "2024-11-12",
+  "test_end": "2026-11-27",
+  "oos_sessions": 504
+ },
+ "facts_total": 114,
+ "facts_grid": [
+  {
+   "id": "d740d0eeb17740a7ba5f1a3614b617a8",
+   "metric": "ebitda · FY2026",
+   "value": "₹72,274 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "0b358fa936ed4cbab294a2298c16e216",
+   "metric": "revenue · FY2026",
+   "value": "₹267,021 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "76216e2cd19c48e3a324b42dabfae5b3",
+   "metric": "annual_volatility_pct · FY2026",
+   "value": "21.51%",
+   "src": "NSE_OHLCV"
+  },
+  {
+   "id": "5b86a8c78b3f4a74a7e2d8aef1c2f642",
+   "metric": "revenue · FY2024",
+   "value": "₹240,893 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "be6ab86c7e5e4334a57cc1e9e56a54ef",
+   "metric": "operating_income · FY2026",
+   "value": "₹67,022 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "0ca05fe6efa44cc3afebbddc83a720c0",
+   "metric": "ebitda · FY2025",
+   "value": "₹71,369 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "ce9d7ffa0304425bacab542dc494bafe",
+   "metric": "net_income · FY2026",
+   "value": "₹49,210 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "1827bfaaa28b40af98c4e1d7fab72699",
+   "metric": "revenue · FY2025",
+   "value": "₹255,324 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "b6874b354e3841faadb610c4db10f735",
+   "metric": "operating_margin · FY2025",
+   "value": "24.40%",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "93cd48e573e845079947b67a8a549372",
+   "metric": "annual_return_pct · FY2026",
+   "value": "-33.57%",
+   "src": "NSE_OHLCV"
+  },
+  {
+   "id": "24d2a49f72e844ed985c500e4c696d13",
+   "metric": "operating_margin · FY2026",
+   "value": "25.10%",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "d98f8038c2c0485b9b7ad1a9f776a670",
+   "metric": "avg_daily_volume · FY2026",
+   "value": "3,034,680 sh",
+   "src": "NSE_OHLCV"
+  },
+  {
+   "id": "73c5e64524bf497e98a71176964ab62b",
+   "metric": "eps · FY2026",
+   "value": "₹136.01",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "2a5864e6a8d346ba90c76aa6d300b723",
+   "metric": "price_close_fy_end · FY2026",
+   "value": "₹2,358.90",
+   "src": "NSE_OHLCV"
+  },
+  {
+   "id": "f58a061303104c7dbf76e3e58362c391",
+   "metric": "eps · FY2025",
+   "value": "₹134.19",
+   "src": "YFINANCE_INCOME_STMT"
+  },
+  {
+   "id": "1c82011688db4ddaaaabcf36463bdde3",
+   "metric": "net_income · FY2025",
+   "value": "₹48,553 Cr",
+   "src": "YFINANCE_INCOME_STMT"
+  }
+ ],
+ "facts_pick": [
+  "0b358fa936ed4cbab294a2298c16e216",
+  "ce9d7ffa0304425bacab542dc494bafe",
+  "24d2a49f72e844ed985c500e4c696d13"
+ ],
+ "cite": {
+  "report_file": "analysis_TCS_e9024c3f.md",
+  "sentence_a": "TCS reported revenue of ₹225,458.00 Cr in FY2023 …",
+  "sentence_b": "and ₹267,021.00 Cr in FY2026",
+  "fact_id": "0b358fa936ed4cbab294a2298c16e216",
+  "metric": "revenue",
+  "fy": 2026,
+  "value": "267021.0 INR_crore",
+  "source": "YFINANCE_INCOME_STMT_TCS_FY2026"
+ },
+ "term_title": "zsh — artha — analysis run · TCS · 27 Nov 2026",
+ "term_lines": [
+  {
+   "text": "[22:07:20] [INIT] Starting analysis for TCS (job: analysis_TCS_e9024c3f)",
+   "at": 0.0
+  },
+  {
+   "text": "[22:07:20] [STAGE1] Collecting fundamentals and quant signals...",
+   "at": 0.08333333333333333
+  },
+  {
+   "text": "[22:07:23] [STAGE1] ✓ 114 facts (84 statement + 30 market)",
+   "at": 0.16666666666666666
+  },
+  {
+   "text": "[22:07:23] [STAGE1] Scoring news sentiment (FinBERT + VADER ensemble)...",
+   "at": 0.25,
+   "note": "label overstates: FinBERT is not installed — VADER scored this run"
+  },
+  {
+   "text": "[22:07:25] [STAGE1] ✓ Sentiment: BULLISH (score=+0.409, 25 headlines)",
+   "at": 0.3333333333333333
+  },
+  {
+   "text": "[22:07:25] [STAGE2] Running agent reasoning...",
+   "at": 0.4166666666666667
+  },
+  {
+   "text": "[22:09:38] [STAGE2] ✓ Fundamentals narrative written",
+   "at": 0.5
+  },
+  {
+   "text": "22:09:43 [ERROR] Google Gemini API error: 503 - This model is currently experiencing high demand.",
+   "at": 0.5833333333333334,
+   "kind": "err"
+  },
+  {
+   "text": "[22:09:46] [STAGE2] ✓ Sentiment narrative written",
+   "at": 0.6666666666666666
+  },
+  {
+   "text": "[22:09:46] [STAGE2] ✓ Risk: 0 blocks, 0 warnings",
+   "at": 0.75
+  },
+  {
+   "text": "[22:09:46] [STAGE3] Synthesizing final report...",
+   "at": 0.8333333333333334
+  },
+  {
+   "text": "[22:09:52] [STAGE3] ✓ Report: 5181 chars, 87/87 citations resolved",
+   "at": 0.9166666666666666,
+   "kind": "gate"
+  },
+  {
+   "text": "[22:09:52] [DONE] Analysis complete in 152.0s",
+   "at": 1.0
+  }
+ ],
+ "intraday": {
+  "sessions": 986,
+  "symbols": 68,
+  "first_day": "2022-11-28",
+  "last_day": "2026-11-26",
+  "cost": 4.774,
+  "rows": [
+   {
+    "label": "30-min reversal",
+    "edge": -0.109
+   },
+   {
+    "label": "Gap fade",
+    "edge": 0.432
+   },
+   {
+    "label": "Intraday momentum",
+    "edge": 0.59
+   },
+   {
+    "label": "Intraday pairs",
+    "edge": -0.545
+   }
+  ],
+  "passed": 0
+ },
+ "manifest": {
+  "sha256": "8b4c508c6180f866d9c08317f25df6389ea82cecb3e7fba60e753657afed0828",
+  "orders": 231,
+  "archived": "27 Nov 2026 · 15:40 IST"
+ },
+ "pairs": {
+  "total_scanned": 2211,
+  "cointegrated": 183,
+  "backtested": 20,
+  "validated": 1
+ },
+ "pair": {
+  "sharpe_ratio": 1.2646,
+  "max_drawdown": 0.065549
+ }
+}

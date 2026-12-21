@@ -311,12 +311,16 @@ def _universe() -> list[str]:
 class IntradayScheduler:
     """Runs a cycle 20 s after every 5-minute bar close during the session (single owner via file lock)."""
 
+    STANDBY_RETRY_S = 60
+
     def __init__(self, engine_factory: Callable[[], IntradayEngine], lock_path: Path = LOCK_PATH):
+        from app.quant.leader import LeaderLock
+
         self._factory, self.lock_path = engine_factory, Path(lock_path)
+        self._leader = LeaderLock("paper-intraday", self.lock_path)
         self._engine: Optional[IntradayEngine] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
-        self._lock_fh = None
         self._run_lock = threading.Lock()
         self.state, self.last_result, self.last_error, self.next_run_at = "stopped", None, None, None
 
@@ -326,21 +330,10 @@ class IntradayScheduler:
         return self._engine
 
     def start(self) -> None:
-        import fcntl
-
         if self._thread and self._thread.is_alive():
             return
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.lock_path, "a+")
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            fh.close()
-            self.state = "standby"
-            return
-        self._lock_fh = fh
         self._stop.clear()
-        self.state = "running"
+        self.state = "starting"
         self._thread = threading.Thread(target=self._loop, daemon=True, name="intraday-paper")
         self._thread.start()
 
@@ -348,13 +341,15 @@ class IntradayScheduler:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=10)
-        if self._lock_fh:
-            self._lock_fh.close()
-            self._lock_fh = None
+        self._leader.release()
         self.state = "stopped"
 
     def run_now(self) -> dict:
-        with self._run_lock:
+        """One cycle. Raises ``NotLeader`` if another process owns the intraday engine."""
+        from app.data import kite as _kite
+
+        # The operator's own engines: simulated fills for the operator's books.
+        with self._run_lock, self._leader.ownership(), _kite.operator_scope():
             try:
                 self.last_result = self.engine().run_cycle()
                 self.last_error = None
@@ -375,6 +370,11 @@ class IntradayScheduler:
 
     def _loop(self) -> None:
         while not self._stop.is_set():
+            if not self._leader.acquire():
+                self.state = "standby"
+                self._stop.wait(timeout=self.STANDBY_RETRY_S)
+                continue
+            self.state = "running"
             try:
                 self.run_now()
             except Exception:
@@ -386,6 +386,7 @@ class IntradayScheduler:
 
     def status(self) -> dict:
         return {"state": self.state, "last_error": self.last_error, "next_run_at": self.next_run_at,
+                "owner_lock": self._leader.describe(),
                 "last_run": {k: v for k, v in (self.last_result or {}).items() if k != "orders"} or None}
 
 

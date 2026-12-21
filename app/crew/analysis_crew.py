@@ -38,6 +38,7 @@ from app.agents.writer_agent import (
     check_citations,
     persist_report_citations,
 )
+from app.data.news import sentiment_method_label
 from app.factstore.schemas import FactType, NarrativeFact, Severity
 from app.factstore.store import FactStore
 from app.llm.router import get_cheap_llm, get_mid_llm, get_deep_llm
@@ -181,12 +182,13 @@ class AnalysisCrew:
         # The quant engine is an independent automated worker (see app/quant/simulator.py).
         # Fundamental analysis is purely about financial statements + market data.
 
-        # 1b. Sentiment analysis (deterministic FinBERT+VADER — no LLM tokens)
+        # 1b. Sentiment analysis (deterministic FinBERT+VADER, or VADER only when
+        #     transformers is absent — no LLM tokens)
         if stages.get("sentiment", {}).get("status") == "ok":
             progress("stage1", "↻ Resumed with stored sentiment facts")
         else:
             try:
-                progress("stage1", "📰 Scoring news sentiment (FinBERT + VADER ensemble)...")
+                progress("stage1", f"📰 Scoring news sentiment ({sentiment_method_label()})...")
                 sentiment_signal = run_sentiment_analysis(
                     job_id=job_id,
                     store=self.store,

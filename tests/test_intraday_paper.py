@@ -12,6 +12,10 @@ from app.quant import intraday_paper as ip
 from app.quant import intraday_research as ir
 from app.quant import paper_book as pb
 
+import pytest as _pytest
+
+pytestmark = _pytest.mark.usefixtures("ledger_backend")
+
 IST = pb.IST
 SYMS = [f"S{i}" for i in range(15)]
 

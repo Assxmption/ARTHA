@@ -132,7 +132,7 @@ class InstrumentIndex:
         try:
             from app.data import kite
 
-            client = kite.get_client()
+            client = kite.get_client(reference=True)   # instrument master: reference data
             return client.instruments("NSE"), str(kite._session_trading_day())
         except Exception:
             return None, None

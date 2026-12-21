@@ -177,7 +177,97 @@ class DemoQuota:
             self._day, self._by_visitor, self._total = None, {}, 0
 
 
-demo_quota = DemoQuota()
+class PgDemoQuota(DemoQuota):
+    """The same caps, kept in Postgres so restarts and extra workers can't reset
+    or multiply them. Visitors are stored as an HMAC, never in the clear."""
+
+    @staticmethod
+    def _hash(visitor: str) -> str:
+        import hashlib
+        import hmac
+
+        secret = (os.getenv("SECRET_KEY") or os.getenv("SUPABASE_JWT_SECRET") or "artha-demo-quota").encode()
+        return hmac.new(secret, visitor.encode(), hashlib.sha256).hexdigest()[:32]
+
+    @staticmethod
+    def _today() -> str:
+        return datetime.now(IST).date().isoformat()
+
+    def remaining(self, visitor: str) -> dict:
+        from app import db
+
+        per_visitor, per_day = self.limits()
+        day, vh = self._today(), self._hash(visitor)
+
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(SUM(used), 0), COALESCE(MAX(used) FILTER (WHERE visitor_hash = %s), 0) "
+                            "FROM demo_quota WHERE day = %s", (vh, day))
+                return cur.fetchone()
+
+        total, mine = db.get_pool().run(q)
+        return {"visitor_remaining": max(0, per_visitor - int(mine)), "day_remaining": max(0, per_day - int(total)),
+                "per_visitor": per_visitor, "per_day": per_day}
+
+    def consume(self, visitor: str) -> Optional[str]:
+        from app import db
+
+        per_visitor, per_day = self.limits()
+        day, vh = self._today(), self._hash(visitor)
+
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext('artha.demo_quota.' || %s))", (day,))
+                cur.execute("SELECT COALESCE(SUM(used), 0), COALESCE(MAX(used) FILTER (WHERE visitor_hash = %s), 0) "
+                            "FROM demo_quota WHERE day = %s", (vh, day))
+                total, mine = cur.fetchone()
+                if total >= per_day:
+                    return "The shared demo quota for today is used up"
+                if mine >= per_visitor:
+                    return f"You have used your {per_visitor} free AI reports for today"
+                cur.execute("INSERT INTO demo_quota (day, visitor_hash, used) VALUES (%s, %s, 1) "
+                            "ON CONFLICT (day, visitor_hash) DO UPDATE SET used = demo_quota.used + 1", (day, vh))
+                cur.execute("DELETE FROM demo_quota WHERE day < %s", (day,))
+                return None
+
+        return db.get_pool().run(q, retries=0)
+
+    def reset(self) -> None:
+        from app import db
+
+        def q(conn):
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM demo_quota")
+
+        db.get_pool().run(q)
+
+
+class _QuotaProxy:
+    """Picks the backend at call time: Postgres when configured, else in memory."""
+
+    def __init__(self) -> None:
+        self._memory = DemoQuota()
+        self._pg = PgDemoQuota()
+
+    def _impl(self) -> DemoQuota:
+        from app import db
+
+        return self._pg if db.is_postgres_configured() else self._memory
+
+    def limits(self):
+        return DemoQuota.limits()
+
+    def remaining(self, visitor: str) -> dict:
+        return self._impl().remaining(visitor)
+
+    def consume(self, visitor: str) -> Optional[str]:
+        return self._impl().consume(visitor)
+
+    def reset(self) -> None:
+        self._impl().reset()
+
+
+demo_quota = _QuotaProxy()
 
 
 @dataclass(frozen=True)

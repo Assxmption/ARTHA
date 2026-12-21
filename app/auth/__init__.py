@@ -61,6 +61,7 @@ PROTECTED_PREFIXES = (
     # Kite's redirect carries no bearer token; it is guarded by a one-time state).
     "/api/kite/login",
     "/api/kite/logout",
+    "/api/kite/me",          # a visitor's own Kite app and session
 )
 
 

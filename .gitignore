@@ -88,3 +88,9 @@ Desktop.ini
 
 # Generated AI analysis reports (kept locally, not in the repo)
 data/Reports/analysis_*
+
+# Rendered film masters (hundreds of MB; kept locally, not in git)
+docs/film/*.mp4
+
+# Test fixtures are small and required by the suite (CI has no data_cache).
+!tests/fixtures/*.parquet

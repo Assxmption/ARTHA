@@ -17,7 +17,7 @@ import pandas as pd
 import pytest
 
 import app.quant.live_dashboard as ld
-from app.quant.backtest import MAX_OOS_DRAWDOWN, MIN_OOS_SHARPE, MIN_OOS_TRADING_DAYS
+from app.quant.backtest import MAX_OOS_DRAWDOWN, MIN_DEFLATED_SHARPE, MIN_OOS_SHARPE, MIN_OOS_TRADING_DAYS
 from app.quant.multi_strategy import vol_target_returns
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -84,7 +84,8 @@ def test_gate_flags_follow_rule_6_thresholds(result):
         check(port[key])
     for pair in result["pairs"]["pairs"]:
         check(pair["oos"])
-        assert pair["validated"] is pair["oos"]["validated"]
+        # Pairs are picked from many candidates, so they need the deflated Sharpe too.
+        assert pair["validated"] is (pair["oos"]["validated"] and pair["deflated_sharpe"] > MIN_DEFLATED_SHARPE)
     assert result["pairs"]["validated"] == sum(p["validated"] for p in result["pairs"]["pairs"])
 
 
@@ -211,3 +212,53 @@ def test_cache_computes_synchronously_when_empty(tmp_path):
         path=tmp_path / "d.json", compute=lambda: {**_res(datetime.now(IST)), "as_of": "x"}
     )
     assert cache.get()["as_of"] == "x"
+
+
+# ── Pair gate: the best of many candidates is not evidence by itself ──────────
+
+def _pairs_panel(monkeypatch, sharpes, n=504):
+    """Run the real panel code with stubbed discovery and backtests of given OOS Sharpe."""
+    import types
+
+    import app.quant.statarb as statarb
+    import app.quant.statarb_backtest as sb
+
+    idx = pd.bdate_range("2022-01-03", periods=n + 300)
+    names = [f"S{i:02d}" for i in range(len(sharpes) + 1)]
+    prices = {s: pd.Series(np.arange(len(idx)) + 100.0, index=idx) for s in names}
+    streams = {}
+    for i, sr in enumerate(sharpes):
+        x = np.random.default_rng(i).normal(size=len(idx))
+        x[-n:] = (x[-n:] - x[-n:].mean()) / x[-n:].std(ddof=1)
+        streams[names[i + 1]] = pd.Series(0.005 * (x + sr / 252**0.5) + 1.06 ** (1 / 252) - 1, index=idx)
+    cand = [types.SimpleNamespace(symbol_a=names[0], symbol_b=b, p_value=0.001, half_life=10.0) for b in names[1:]]
+    monkeypatch.setattr(statarb, "discover_pairs", lambda p: cand)
+    monkeypatch.setattr(statarb, "has_unit_root", lambda s: s is not None)
+    monkeypatch.setattr(statarb, "generate_pair_signals", lambda *a, **k: [])
+    pos = pd.Series(1, index=idx)
+    monkeypatch.setattr(sb, "backtest_pair", lambda a, b, x, y: types.SimpleNamespace(
+        daily_returns=streams[y], positions=pos, entry_hedge=pd.Series(1.0, index=idx),
+        leg_weights=pd.DataFrame({"a": 0.5, "b": -0.5}, index=idx)))
+    return ld.compute_pairs_panel(prices, idx[0], idx[299], idx[300])
+
+
+def test_lucky_best_of_twenty_is_not_validated(monkeypatch):
+    spread = list(np.linspace(-1.6, 0.6, 19))
+    panel = _pairs_panel(monkeypatch, [1.3, *spread])
+    best = max(panel["pairs"], key=lambda p: p["oos"]["sharpe_ratio"])
+    assert best["oos"]["sharpe_ratio"] > MIN_OOS_SHARPE and best["oos"]["validated"]
+    assert best["deflated_sharpe"] < MIN_DEFLATED_SHARPE and best["validated"] is False
+    assert panel["validated"] == 0
+
+
+def test_a_strong_pair_can_still_pass(monkeypatch):
+    panel = _pairs_panel(monkeypatch, [4.0, 0.1, -0.1, 0.0, 0.2])
+    assert panel["pairs"][0]["validated"] is True and panel["validated"] == 1
+
+
+def test_result_from_another_engine_version_is_not_served(tmp_path):
+    import json
+    path = tmp_path / "d.json"
+    path.write_text(json.dumps({"engine_version": "live-2", "computed_at": "2026-12-21T12:56:10+05:30", "marker": "old"}))
+    fresh = {"engine_version": ld.ENGINE_VERSION, "computed_at": ld._now_ist().isoformat(), "marker": "new"}
+    assert ld.LiveDashboardCache(path=path, compute=lambda: fresh).get()["marker"] == "new"

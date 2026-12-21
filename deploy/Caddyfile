@@ -1,0 +1,53 @@
+# ARTHA reverse proxy. Caddy obtains and renews the TLS certificate itself
+# (ports 80/443 must be open and the domain's A record must point here).
+#
+# Headers: the app already sets CSP, X-Frame-Options, X-Content-Type-Options,
+# X-XSS-Protection, HSTS, Referrer-Policy, COOP, Permissions-Policy and
+# Server (app/security/__init__.py). Caddy must not add second copies:
+#   ">Name value"  deferred SET: replaces the upstream value, so exactly one
+#   "?Name value"  set only when absent: covers Caddy's own error pages (502)
+#   "-Name"        deferred delete
+
+{$ARTHA_DOMAIN} {
+	encode {
+		zstd
+		gzip
+		# Explicit list so text/event-stream (analysis progress) is never
+		# buffered by a compressor.
+		match {
+			header Content-Type text/html*
+			header Content-Type text/css*
+			header Content-Type text/plain*
+			header Content-Type text/javascript*
+			header Content-Type application/javascript*
+			header Content-Type application/json*
+			header Content-Type image/svg+xml*
+		}
+	}
+
+	header {
+		# Same policy as the app (one header), also on Caddy-generated responses.
+		>Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		?X-Content-Type-Options "nosniff"
+		?X-Frame-Options "DENY"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		# Not set by the app:
+		Cross-Origin-Resource-Policy "same-origin"
+		X-Permitted-Cross-Domain-Policies "none"
+		# Caddy adds "Server: Caddy" next to the app's; drop both.
+		-Server
+	}
+
+	# Client IP: Caddy trusts no upstream proxies, so X-Forwarded-For carries
+	# only the real client address -> the app runs with TRUSTED_PROXY_HOPS=1.
+	reverse_proxy app:8000 {
+		flush_interval -1
+		health_uri /api/health
+		health_interval 30s
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

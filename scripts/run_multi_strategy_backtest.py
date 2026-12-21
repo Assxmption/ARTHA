@@ -1315,6 +1315,12 @@ def save_report(result_df: pd.DataFrame, report_name: str = "multi_strategy"):
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     report_path = REPORT_DIR / f"{report_name}_{timestamp}.json"
+    # The simulator passes an explicit output path, so concurrent runs never read
+    # each other's report (it used to pick "the latest file" by name).
+    explicit = __import__("os").environ.get("ARTHA_REPORT_PATH", "").strip()
+    if explicit:
+        report_path = Path(explicit)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
 
     report = {
         "timestamp": timestamp,

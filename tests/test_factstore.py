@@ -36,11 +36,13 @@ from app.factstore.schemas import (
 from app.factstore.store import FactStore
 
 
-@pytest.fixture
-def store(tmp_path):
-    """Create a fresh FactStore backed by a temporary SQLite DB."""
-    db_path = str(tmp_path / "test_factstore.db")
-    return FactStore(db_path=db_path)
+@pytest.fixture(params=["sqlite", "postgres"])
+def store(request, tmp_path):
+    """A fresh FactStore on each backend. Postgres runs only with ARTHA_TEST_PG=1."""
+    if request.param == "sqlite":
+        return FactStore(db_path=str(tmp_path / "test_factstore.db"))
+    url, _schema = request.getfixturevalue("pg_schema")
+    return FactStore(db_url=url)
 
 
 @pytest.fixture
@@ -312,6 +314,21 @@ class TestFactStoreCheckpointing:
         assert state["status"] == "running"
         assert state["current_stage"] == "fundamentals"
         assert state["attempt_count"] == 3
+        assert state["stages"]["fundamentals"]["status"] == "ok"
+
+    def test_job_state_survives_pool_restart_on_postgres(self, pg_schema):
+        """Same guarantee on Postgres: a new process (new pool) sees the checkpoint."""
+        from app import db
+
+        url, _schema = pg_schema
+        FactStore(db_url=url).upsert_job(
+            job_id="resume-job", symbol="SBIN", status="running",
+            current_stage="fundamentals", stages={"fundamentals": {"status": "ok"}},
+            attempt_count=2,
+        )
+        db.close_all()                      # simulate a process restart
+        state = FactStore(db_url=url).get_job_state("resume-job")
+        assert state["attempt_count"] == 2
         assert state["stages"]["fundamentals"]["status"] == "ok"
 
 
